@@ -238,7 +238,7 @@ sequenceDiagram
 | `mobpool audit` | `--platform ios\|android\|all`, `--json` | Lists booted devices, RAM/CPU usage, slim status, active owners, and Mac free memory % |
 | `mobpool preflight` | `--platform ios\|android` | Runs audit and exits non-zero if platform cap, total cap, or Mac memory floor would be exceeded |
 | `mobpool acquire` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL` | Atomically acquires lock, checks caps/memory, boots a free slim pool device, and writes a TTL lease |
-| `mobpool renew <id>` | `--ttl SEC` | Extends an active TTL lease (heartbeat) by UDID, AVD name, or `emulator-XXXX` serial |
+| `mobpool renew <id>` | `--ttl SEC`, `--force` | Extends an active TTL lease (heartbeat) by UDID, AVD name, or `emulator-XXXX` serial; refuses leases owned by another session unless `--force` |
 | `mobpool release <id>` | `--keep-apps`, `--force` | Refuses to kill non-self owned devices unless `--force`; cleans user apps, shuts down, and removes lease |
 | `mobpool owners` | `--platform ios\|android\|all` | Lists all currently claimed devices and their resolved owner source |
 | `mobpool slim <id>` | `--platform ios\|android`, `--force` | Applies the slimming profile (`simslim on` / `avdslim on`); blocks non-self owned devices unless `--force` |
@@ -333,6 +333,8 @@ Before booting, selecting pool devices, or shutting anything down, `mobpool` res
 4. **Running target app detection** (`MOBPOOL_APP_ID`) — Marks a booted device as owned if your dev app process is actively running on it.
 
 Any device owned by another session is marked `[claimed:...]` in `audit`, skipped by `init` and `acquire`, and protected from `release` unless explicitly overridden with `--force` or `MOBPOOL_FORCE_RELEASE=1`.
+
+A lease can only be renewed by the session that holds it: the same `MOBPOOL_OWNER`, or the workspace that acquired it (or a folder inside it). Renewing someone else's lease prints `BLOCKED` and leaves it untouched, so a dead session's lease still expires on time. `renew --force` overrides this; `MOBPOOL_FORCE_RELEASE` does not.
 
 ---
 

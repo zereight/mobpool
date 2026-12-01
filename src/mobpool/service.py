@@ -789,11 +789,36 @@ def renew_device(
     adapters: dict[str, PlatformAdapter],
     device_or_runtime_id: str,
     ttl_sec: int | None,
+    force: bool = False,
+    *,
+    match_workspace: bool = True,
+    self_owners: set[str] | None = None,
 ) -> ServiceResult:
     _adapter, dev = find_device_by_id(adapters, device_or_runtime_id)
     canonical_id = dev.device_id if dev else device_or_runtime_id
     try:
         with state_lock(cfg.config_dir):
+            owner = resolve_owner(
+                cfg,
+                canonical_id,
+                match_workspace=match_workspace,
+                self_owners=self_owners,
+            )
+            if (
+                owner is not None
+                and owner.source == "mobpool"
+                and not owner.is_self
+                and not force
+            ):
+                return ServiceResult(
+                    ok=False,
+                    exit_code=1,
+                    message=(
+                        f"BLOCKED: {canonical_id} is owned by {owner.display()}. "
+                        "Renew it from the session that acquired it."
+                    ),
+                    data={"requires_force": True, "owner": _owner_to_dict(owner)},
+                )
             record = renew_claim(cfg, canonical_id, ttl_sec=ttl_sec)
     except LockTimeoutError as exc:
         return ServiceResult(ok=False, exit_code=1, message=str(exc))

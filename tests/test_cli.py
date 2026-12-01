@@ -8,6 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 
 from mobpool.cli import run_cli
+from mobpool.claims import read_active_claim, write_claim
 from mobpool.platforms.base import DeviceInfo
 from tests.test_claims import make_cfg
 
@@ -178,6 +179,39 @@ class TestCLI(unittest.TestCase):
                 )
             self.assertEqual(rc, 2)
             self.assertIn("non-loopback", buf.getvalue())
+
+    def test_cli_renew_blocks_foreign_lease_unless_forced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_a = make_cfg(root, owner_label="agent-a", workspace=root / "ws-a")
+            cfg_b = make_cfg(root, owner_label="agent-b", workspace=root / "ws-b")
+            adapters = {
+                "ios": FakeAdapter("ios", [DeviceInfo("ios", "SIM-1", "iPhone 18 Pro", "Booted", "27.2", runtime_id="SIM-1")]),
+                "android": FakeAdapter("android", []),
+            }
+            write_claim(cfg_a, "SIM-1", "ios", owner="agent-a", ttl_sec=600)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = run_cli(["renew", "SIM-1", "--ttl", "3600"], cfg=cfg_b, adapters=adapters, free_pct_fn=lambda: 60)
+            self.assertEqual(rc, 1)
+            self.assertIn("BLOCKED", buf.getvalue())
+            self.assertIn("agent-a", buf.getvalue())
+            self.assertNotIn("--force", buf.getvalue())
+            active = read_active_claim(cfg_a, "SIM-1")
+            assert active is not None
+            self.assertEqual(active.ttl_sec, 600)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = run_cli(
+                    ["renew", "SIM-1", "--ttl", "3600", "--force"],
+                    cfg=cfg_b,
+                    adapters=adapters,
+                    free_pct_fn=lambda: 60,
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("RENEWED SIM-1 by agent-a", buf.getvalue())
 
 
 if __name__ == "__main__":

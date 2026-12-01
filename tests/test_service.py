@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
-from mobpool.claims import write_claim
-from mobpool.lock import acquire_lock
+from mobpool.claims import claim_path, read_active_claim, write_claim
+from mobpool.lock import acquire_lock, state_lock
 from mobpool.platforms.base import DeviceInfo
 from mobpool.service import (
     acquire_device,
@@ -341,6 +346,161 @@ class TestService(unittest.TestCase):
             renew_missing = renew_device(cfg_a, adapters, "SIM-OWNED", ttl_sec=600)
             self.assertFalse(renew_missing.ok)
             self.assertIn("No active claim", renew_missing.message)
+
+    def test_renew_device_blocks_foreign_lease_and_extends_own(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_a = make_cfg(root, owner_label="agent-a", workspace=root / "ws-a")
+            cfg_b = make_cfg(root, owner_label="agent-b", workspace=root / "ws-b")
+            cfg_a_subdir = make_cfg(root, owner_label="", workspace=root / "ws-a" / "sub")
+            ios = FakeAdapter(
+                "ios",
+                [DeviceInfo("ios", "SIM-A", "iPhone 17", "Booted", "27.2", runtime_id="SIM-A")],
+            )
+            adapters = {"ios": ios, "android": FakeAdapter("android", [])}
+            write_claim(cfg_a, "SIM-A", "ios", owner="agent-a", ttl_sec=600)
+            lease_file = claim_path(cfg_a, "SIM-A")
+            lease_before = lease_file.read_text(encoding="utf-8")
+
+            blocked = renew_device(cfg_b, adapters, "SIM-A", ttl_sec=7200)
+            self.assertFalse(blocked.ok)
+            self.assertEqual(blocked.exit_code, 1)
+            self.assertIn("BLOCKED", blocked.message)
+            self.assertIn("agent-a", blocked.message)
+            self.assertNotIn("--force", blocked.message)
+            self.assertTrue(blocked.data.get("requires_force"))
+            self.assertEqual(blocked.data["owner"]["label"], "agent-a")
+            self.assertEqual(lease_file.read_text(encoding="utf-8"), lease_before)
+
+            own = renew_device(cfg_a, adapters, "SIM-A", ttl_sec=7200)
+            self.assertTrue(own.ok, own.message)
+            self.assertEqual(own.data["owner"], "agent-a")
+            self.assertEqual(own.data["ttl_sec"], 7200)
+            self.assertGreater(own.data["remaining_sec"], 600)
+
+            from_subdir = renew_device(cfg_a_subdir, adapters, "SIM-A", ttl_sec=900)
+            self.assertTrue(from_subdir.ok, from_subdir.message)
+            self.assertEqual(from_subdir.data["owner"], "agent-a")
+
+    def test_renew_device_force_flag_is_the_only_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_a = make_cfg(root, owner_label="agent-a", workspace=root / "ws-a")
+            cfg_b = make_cfg(root, owner_label="agent-b", workspace=root / "ws-b")
+            ios = FakeAdapter(
+                "ios",
+                [DeviceInfo("ios", "SIM-A", "iPhone 17", "Booted", "27.2", runtime_id="SIM-A")],
+            )
+            adapters = {"ios": ios, "android": FakeAdapter("android", [])}
+            write_claim(cfg_a, "SIM-A", "ios", owner="agent-a", ttl_sec=600)
+
+            with mock.patch.dict(os.environ, {"MOBPOOL_FORCE_RELEASE": "1"}):
+                env_only = renew_device(cfg_b, adapters, "SIM-A", ttl_sec=7200)
+            self.assertFalse(env_only.ok)
+            self.assertIn("BLOCKED", env_only.message)
+
+            forced = renew_device(cfg_b, adapters, "SIM-A", ttl_sec=7200, force=True)
+            self.assertTrue(forced.ok, forced.message)
+            self.assertEqual(forced.data["owner"], "agent-a")
+            active = read_active_claim(cfg_a, "SIM-A")
+            assert active is not None
+            self.assertEqual(active.owner, "agent-a")
+            self.assertEqual(active.ttl_sec, 7200)
+
+    def test_renew_device_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_a = make_cfg(root, owner_label="agent-a", workspace=root / "ws-a")
+            cfg_b = make_cfg(root, owner_label="agent-b", workspace=root / "ws-b")
+            ios = FakeAdapter(
+                "ios",
+                [
+                    DeviceInfo("ios", "SIM-A", "iPhone 17", "Booted", "27.2", runtime_id="SIM-A"),
+                    DeviceInfo("ios", "SIM-PKG", "iPhone 17e", "Booted", "27.2", runtime_id="SIM-PKG"),
+                ],
+            )
+            adapters = {"ios": ios, "android": FakeAdapter("android", [])}
+
+            # An expired foreign lease is gone, not blocked: nobody can revive it
+            write_claim(cfg_a, "SIM-A", "ios", owner="agent-a", ttl_sec=600, now=time.time() - 3600)
+            expired = renew_device(cfg_b, adapters, "SIM-A", ttl_sec=600)
+            self.assertFalse(expired.ok)
+            self.assertIn("No active claim", expired.message)
+            self.assertNotIn("BLOCKED", expired.message)
+
+            # Device not listed (simulator tool missing / device deleted): raw id is still guarded
+            unavailable = {
+                "ios": UnavailableAdapter("ios", "missing simctl"),
+                "android": UnavailableAdapter("android", "missing adb"),
+            }
+            write_claim(cfg_a, "SIM-GONE", "ios", owner="agent-a", ttl_sec=600)
+            gone_foreign = renew_device(cfg_b, unavailable, "SIM-GONE", ttl_sec=600)
+            self.assertFalse(gone_foreign.ok)
+            self.assertIn("BLOCKED", gone_foreign.message)
+            self.assertTrue(renew_device(cfg_a, unavailable, "SIM-GONE", ttl_sec=600).ok)
+
+            # Only a worktree (rb) owner and no mobpool lease: nothing to renew
+            other_worktree = root / "other-worktree"
+            other_worktree.mkdir()
+            assert cfg_a.rb_claims_dir is not None
+            (cfg_a.rb_claims_dir / "SIM-RB").mkdir(parents=True)
+            (cfg_a.rb_claims_dir / "SIM-RB" / "owner").write_text(str(other_worktree), encoding="utf-8")
+            rb_only = renew_device(cfg_b, adapters, "SIM-RB", ttl_sec=600)
+            self.assertFalse(rb_only.ok)
+            self.assertIn("No active claim", rb_only.message)
+
+            # Leased from a subfolder, renewed from its parent folder: not the same session
+            cfg_pkg = make_cfg(root, owner_label="", workspace=root / "mono" / "pkg")
+            cfg_mono = make_cfg(root, owner_label="", workspace=root / "mono")
+            write_claim(cfg_pkg, "SIM-PKG", "ios", owner="pkg-task", ttl_sec=600)
+            from_parent = renew_device(cfg_mono, adapters, "SIM-PKG", ttl_sec=600)
+            self.assertFalse(from_parent.ok)
+            self.assertIn("pkg-task", from_parent.message)
+            self.assertTrue(renew_device(cfg_pkg, adapters, "SIM-PKG", ttl_sec=600).ok)
+
+            # A state lock left by a dead process is recovered, and the owner check still applies
+            write_claim(cfg_a, "SIM-A", "ios", owner="agent-a", ttl_sec=600)
+            stale_lock = cfg_a.config_dir / "state.lock"
+            stale_lock.mkdir(parents=True)
+            (stale_lock / "meta.json").write_text(
+                json.dumps({"pid": 999999, "created_at": 1.0}), encoding="utf-8"
+            )
+            self.assertIn("BLOCKED", renew_device(cfg_b, adapters, "SIM-A", ttl_sec=600).message)
+            self.assertTrue(renew_device(cfg_a, adapters, "SIM-A", ttl_sec=600).ok)
+
+    def test_renew_device_judges_owner_inside_state_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_a = make_cfg(root, owner_label="agent-a", workspace=root / "ws-a")
+            cfg_b = make_cfg(root, owner_label="agent-b", workspace=root / "ws-b")
+            ios = FakeAdapter(
+                "ios",
+                [DeviceInfo("ios", "SIM-A", "iPhone 17", "Booted", "27.2", runtime_id="SIM-A")],
+            )
+            adapters = {"ios": ios, "android": FakeAdapter("android", [])}
+            write_claim(cfg_a, "SIM-A", "ios", owner="agent-a", ttl_sec=600)
+
+            held = threading.Event()
+
+            def hand_lease_to_agent_b() -> None:
+                with state_lock(cfg_a.config_dir):
+                    held.set()
+                    time.sleep(0.3)
+                    write_claim(cfg_b, "SIM-A", "ios", owner="agent-b", ttl_sec=600)
+
+            holder = threading.Thread(target=hand_lease_to_agent_b)
+            holder.start()
+            self.assertTrue(held.wait(timeout=2.0))
+            result = renew_device(cfg_a, adapters, "SIM-A", ttl_sec=7200)
+            holder.join(timeout=2.0)
+
+            self.assertFalse(result.ok)
+            self.assertIn("BLOCKED", result.message)
+            self.assertIn("agent-b", result.message)
+            active = read_active_claim(cfg_a, "SIM-A")
+            assert active is not None
+            self.assertEqual(active.owner, "agent-b")
+            self.assertEqual(active.ttl_sec, 600)
 
 
 if __name__ == "__main__":
