@@ -181,8 +181,9 @@ def cmd_renew(
     adapters: dict[str, PlatformAdapter],
     device_or_runtime_id: str,
     ttl_sec: int | None,
+    force: bool = False,
 ) -> int:
-    result = renew_device(cfg, adapters, device_or_runtime_id, ttl_sec)
+    result = renew_device(cfg, adapters, device_or_runtime_id, ttl_sec, force)
     if result.message:
         print(result.message)
     return result.exit_code
@@ -288,6 +289,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren = sub.add_parser("renew", help="Extend an active TTL lease (heartbeat).")
     p_ren.add_argument("device_id")
     p_ren.add_argument("--ttl", type=int, default=None)
+    p_ren.add_argument(
+        "--force",
+        action="store_true",
+        help="Renew a lease owned by another session.",
+    )
 
     p_rel = sub.add_parser("release", help="Clean apps, shut down device, and drop its lease.")
     p_rel.add_argument("device_id")
@@ -356,7 +362,7 @@ def run_cli(
             config, resolved_adapters, args.platform, args.ttl, args.owner, free_pct_fn
         )
     if command == "renew":
-        return cmd_renew(config, resolved_adapters, args.device_id, args.ttl)
+        return cmd_renew(config, resolved_adapters, args.device_id, args.ttl, args.force)
     if command == "release":
         return cmd_release(
             config, resolved_adapters, args.device_id, args.keep_apps, args.force

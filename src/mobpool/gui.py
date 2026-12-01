@@ -380,7 +380,14 @@ class MobpoolDashboardController:
                     f"Another operation is already running: {conflict.label}"
                 )
 
-        result = renew_device(self.cfg, self.adapters, device_id, ttl_sec)
+        result = renew_device(
+            self.cfg,
+            self.adapters,
+            device_id,
+            ttl_sec,
+            match_workspace=False,
+            self_owners=self.snapshot_self_owners(),
+        )
         self.record_sync_event(
             action="renew",
             label=f"Renew {device_id}",

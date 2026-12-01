@@ -11,7 +11,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 
-from mobpool.claims import write_claim
+from mobpool.claims import claim_path, write_claim
 from mobpool.gui import create_gui_server, serve_gui, validate_bind_host
 from mobpool.gui_assets import APP_JS, render_index_html
 from mobpool.platforms.base import DeviceInfo
@@ -321,6 +321,24 @@ class TestGUI(unittest.TestCase):
                 job = _wait_job(port, json.loads(raw.decode())["job"]["id"])
                 self.assertEqual(job["status"], "failed")
                 self.assertTrue(job["data"].get("requires_force"))
+
+                # Renewing SIM-FOREIGN (cli-agent's lease, same workspace) is blocked and leaves the lease alone
+                lease_before = claim_path(cfg_same_ws, "SIM-FOREIGN").read_text(encoding="utf-8")
+                status, _, raw = _request(
+                    port,
+                    "POST",
+                    "/api/renew",
+                    headers=auth,
+                    body=json.dumps({"device_id": "SIM-FOREIGN", "ttl_sec": 7200}).encode(),
+                )
+                self.assertEqual(status, 400)
+                renew_body = json.loads(raw.decode())
+                self.assertFalse(renew_body["ok"])
+                self.assertIn("BLOCKED", renew_body["error"])
+                self.assertIn("cli-agent", renew_body["error"])
+                self.assertEqual(
+                    claim_path(cfg_same_ws, "SIM-FOREIGN").read_text(encoding="utf-8"), lease_before
+                )
 
                 # Adding same-workspace CLI claimed device (booted or shutdown) to pool is blocked
                 write_claim(cfg_same_ws, "SIM-FOREIGN-OFF", "ios", owner="cli-agent", ttl_sec=600)
