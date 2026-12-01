@@ -342,9 +342,12 @@ A lease can only be renewed by the session that holds it: the same `MOBPOOL_OWNE
 
 ```text
 mobpool/
+├── .githooks/pre-commit         # Blocks commits that stage this machine's device IDs
 ├── bin/mobpool                  # Executable CLI entrypoint
 ├── docs/assets/                 # README dashboard screenshot & demo GIF
 ├── pyproject.toml               # Python 3.10+ packaging (zero dependencies)
+├── scripts/
+│   └── check_no_device_ids.py   # Device-ID check the pre-commit hook runs
 ├── skill/SKILL.md               # Drop-in AI agent skill instructions
 ├── src/mobpool/
 │   ├── cli.py                   # Unified CLI subcommands
@@ -367,4 +370,9 @@ mobpool/
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+# Once per clone: refuse commits that stage this Mac's simulator UDIDs, adb serials, or AVD names
+git config core.hooksPath .githooks
 ```
+
+The hook runs `scripts/check_no_device_ids.py`, which compares the paths and added lines you stage against `xcrun simctl list devices`, `adb devices`, and `emulator -list-avds` on your machine. Example IDs such as `A1B2C3D4-1111-4000-8000-000000000001` still pass, a missing tool is skipped, and `emulator-5554`-style serials are ignored because every machine shares them.
