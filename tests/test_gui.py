@@ -258,7 +258,7 @@ class TestGUI(unittest.TestCase):
             )
             android = FakeAdapter(
                 "android",
-                [DeviceInfo("android", "Pixel_9_Bot", "Pixel_9_Bot", "Shutdown", "Android 15")],
+                [DeviceInfo("android", "Example_AVD_1", "Example_AVD_1", "Shutdown", "Android 15")],
             )
             write_claim(cfg_same_ws, "SIM-FOREIGN", "ios", owner="cli-agent", ttl_sec=600)
 

@@ -57,8 +57,8 @@ class TestClaims(unittest.TestCase):
     def test_renew_extends_expiry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_cfg(Path(tmp))
-            write_claim(cfg, "Pixel_9_Bot", "android", ttl_sec=600, now=2000.0)
-            renewed = renew_claim(cfg, "Pixel_9_Bot", ttl_sec=1200, now=2500.0)
+            write_claim(cfg, "Example_AVD_1", "android", ttl_sec=600, now=2000.0)
+            renewed = renew_claim(cfg, "Example_AVD_1", ttl_sec=1200, now=2500.0)
             self.assertIsNotNone(renewed)
             assert renewed is not None
             self.assertEqual(renewed.expires_at, 3700.0)

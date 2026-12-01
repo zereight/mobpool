@@ -82,7 +82,7 @@ class TestCLI(unittest.TestCase):
             cfg_b = make_cfg(root, owner_label="agent-b", workspace=root / "ws-b")
             adapters = {
                 "ios": FakeAdapter("ios", [DeviceInfo("ios", "SIM-1", "iPhone 18 Pro", "Shutdown", "27.2")]),
-                "android": FakeAdapter("android", [DeviceInfo("android", "Pixel_9_Bot", "Pixel_9_Bot", "Shutdown", "Android 15")]),
+                "android": FakeAdapter("android", [DeviceInfo("android", "Example_AVD_1", "Example_AVD_1", "Shutdown", "Android 15")]),
             }
 
             buf = io.StringIO()
@@ -113,7 +113,7 @@ class TestCLI(unittest.TestCase):
             with redirect_stdout(buf):
                 rc = run_cli(["renew", "emulator-5554", "--ttl", "3600"], cfg=cfg_a, adapters=adapters, free_pct_fn=lambda: 60)
             self.assertEqual(rc, 0)
-            self.assertIn("RENEWED Pixel_9_Bot", buf.getvalue())
+            self.assertIn("RENEWED Example_AVD_1", buf.getvalue())
 
             # Audit JSON reports the claimed Android emulator
             buf = io.StringIO()
@@ -130,7 +130,7 @@ class TestCLI(unittest.TestCase):
             with redirect_stdout(buf):
                 rc = run_cli(["release", "emulator-5554"], cfg=cfg_a, adapters=adapters, free_pct_fn=lambda: 60)
             self.assertEqual(rc, 0)
-            self.assertIn("RELEASED Pixel_9_Bot", buf.getvalue())
+            self.assertIn("RELEASED Example_AVD_1", buf.getvalue())
 
     def test_cli_slim_respects_ownership_and_gui_rejects_non_loopback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

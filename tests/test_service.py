@@ -65,14 +65,14 @@ class TestService(unittest.TestCase):
             android = FakeAdapter(
                 "android",
                 [
-                    DeviceInfo("android", "Pixel_9_Bot", "Pixel_9_Bot", "Shutdown", "Android 15"),
+                    DeviceInfo("android", "Example_AVD_1", "Example_AVD_1", "Shutdown", "Android 15"),
                 ],
             )
             adapters = {"ios": ios, "android": android}
 
             write_claim(cfg, "SIM-POOL-BOOT", "ios", owner="agent-a", ttl_sec=600)
             set_pool_membership(cfg, adapters, "ios", "SIM-POOL-BOOT", True, prepare=False)
-            set_pool_membership(cfg, adapters, "android", "Pixel_9_Bot", True, prepare=False)
+            set_pool_membership(cfg, adapters, "android", "Example_AVD_1", True, prepare=False)
 
             state = collect_dashboard_state(
                 cfg,
@@ -93,7 +93,7 @@ class TestService(unittest.TestCase):
             self.assertTrue(by_id["SIM-ORPHAN"]["is_orphan"])
             self.assertEqual(by_id["SIM-ORPHAN"]["tag"], "orphan")
             self.assertEqual(by_id["SIM-FREE"]["tag"], "available")
-            self.assertEqual(by_id["Pixel_9_Bot"]["tag"], "pool")
+            self.assertEqual(by_id["Example_AVD_1"]["tag"], "pool")
 
     def test_set_pool_membership_add_and_remove(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

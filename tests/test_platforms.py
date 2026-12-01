@@ -57,16 +57,16 @@ class TestPlatformHelpers(unittest.TestCase):
             parse_adb_emulators(adb_out),
             [("emulator-5554", "device"), ("emulator-5556", "offline")],
         )
-        self.assertEqual(parse_avd_name_output("Pixel_9_Bot\r\nOK\r\n"), "Pixel_9_Bot")
+        self.assertEqual(parse_avd_name_output("Example_AVD_1\r\nOK\r\n"), "Example_AVD_1")
         picks = select_android_pool_candidates(
-            ["Pixel_9_Pro_Fold_2", "Pixel_9_Bot", "Medium_Phone"],
+            ["Example_Fold_AVD_2", "Example_AVD_1", "Example_AVD_3"],
             count=2,
-            owned_ids={"Medium_Phone"},
+            owned_ids={"Example_AVD_3"},
         )
-        self.assertEqual(picks, ["Pixel_9_Bot", "Pixel_9_Pro_Fold_2"])
+        self.assertEqual(picks, ["Example_AVD_1", "Example_Fold_AVD_2"])
 
-        ps_out = "  2048000  12.5 /path/qemu-system-aarch64 -avd Pixel_9_Bot -no-audio\n"
-        rss, cpu = parse_qemu_metrics(ps_out, "Pixel_9_Bot")
+        ps_out = "  2048000  12.5 /path/qemu-system-aarch64 -avd Example_AVD_1 -no-audio\n"
+        rss, cpu = parse_qemu_metrics(ps_out, "Example_AVD_1")
         self.assertEqual(rss, 2048000 * 1024)
         self.assertAlmostEqual(cpu, 12.5)
 
