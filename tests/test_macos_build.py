@@ -162,6 +162,33 @@ class TestZipappAndBundleAssembly(unittest.TestCase):
             self.assertIn("mobpool", proc.stdout)
 
 
+class TestMacosWorkflows(unittest.TestCase):
+    def test_release_workflow_publishes_tagged_app_zip(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "macos-release.yml").read_text(
+            encoding="utf-8"
+        )
+        for needle in (
+            'tags: ["v*"]',
+            "contents: write",
+            "scripts/build_macos_app.py",
+            "scripts/smoke_macos_app.sh",
+            "mobpool-macos-${GITHUB_REF_NAME}.zip",
+            "gh release create",
+            "gh release upload",
+            "--clobber",
+        ):
+            self.assertIn(needle, workflow)
+
+    def test_ci_workflow_uses_shared_smoke_script(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "macos-app.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("bash scripts/smoke_macos_app.sh", workflow)
+        script = (ROOT / "scripts" / "smoke_macos_app.sh").read_text(encoding="utf-8")
+        for needle in ("codesign --verify", "MOBPOOL_GUI_WATCH_STDIN", "kill -TERM"):
+            self.assertIn(needle, script)
+
+
 class TestMacosSources(unittest.TestCase):
     def test_swift_app_covers_startup_contract(self) -> None:
         swift = (ROOT / "macos" / "MobpoolApp.swift").read_text(encoding="utf-8")

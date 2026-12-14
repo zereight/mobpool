@@ -297,7 +297,8 @@ ln -sf "$PWD/dist/mobpool.app/Contents/Resources/bin/mobpool" ~/.local/bin/mobpo
 
 - **Python discovery**: `MOBPOOL_PYTHON` override, then Homebrew (`/opt/homebrew/bin/python3`, `/usr/local/bin/python3`), the python.org framework, then `PATH`; `/usr/bin/python3` is last and only accepted when it reports 3.10+. With no qualifying interpreter the app shows an alert with install guidance instead of failing silently.
 - **Lifetime**: quitting the app — even force-quit — stops the bundled GUI server, so no orphan server process is left behind.
-- **CI**: `.github/workflows/macos-app.yml` builds the app for every PR and `main` push, smoke-tests the CLI wrapper and GUI server (HTTP response, `SIGTERM` shutdown, stdin-EOF shutdown), and uploads `mobpool-macos.zip` as a workflow artifact. GitHub Release publishing and notarization are not part of v1.
+- **CI**: `.github/workflows/macos-app.yml` builds the app for every PR and `main` push, smoke-tests the CLI wrapper and GUI server (HTTP response, `SIGTERM` shutdown, stdin-EOF shutdown), and uploads `mobpool-macos.zip` as a workflow artifact.
+- **Releases**: pushing a version tag that matches `pyproject.toml` (e.g. `v0.1.0` for version `0.1.0`) runs `.github/workflows/macos-release.yml`, which rebuilds and smoke-tests the app and attaches `mobpool-macos-<tag>.zip` to a GitHub Release. Notarization is still out of scope: downloaded copies are ad-hoc signed and need the quarantine removal above.
 
 ---
 
@@ -372,6 +373,7 @@ mobpool/
 ├── pyproject.toml               # Python 3.10+ packaging (zero dependencies)
 ├── scripts/
 │   ├── build_macos_app.py       # Builds dist/mobpool.app (zipapp + swiftc + ad-hoc sign)
+│   ├── smoke_macos_app.sh       # Bundle/CLI/GUI smoke test shared by CI workflows
 │   └── check_no_device_ids.py   # Device-ID check the pre-commit hook runs
 ├── skill/SKILL.md               # Drop-in AI agent skill instructions
 ├── src/mobpool/
