@@ -6,10 +6,12 @@ from pathlib import Path
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 from mobpool.cli import run_cli
 from mobpool.claims import read_active_claim, write_claim
 from mobpool.platforms.base import DeviceInfo
+from mobpool.service import ServiceResult
 from tests.test_claims import make_cfg
 
 
@@ -19,14 +21,18 @@ class FakeAdapter:
         self.devices: dict[str, DeviceInfo] = {d.device_id: d for d in devices}
         self.prepared: list[str] = []
         self.released: list[tuple[str, bool]] = []
+        self.list_available_calls = 0
+        self.list_booted_calls = 0
 
     def is_available(self) -> tuple[bool, str]:
         return True, "ok"
 
     def list_available(self) -> list[DeviceInfo]:
+        self.list_available_calls += 1
         return list(self.devices.values())
 
     def list_booted(self) -> list[DeviceInfo]:
+        self.list_booted_calls += 1
         return [d for d in self.devices.values() if d.state == "Booted"]
 
     def select_pool(self, count: int, owned_ids: set[str]) -> list[str]:
@@ -179,6 +185,68 @@ class TestCLI(unittest.TestCase):
                 )
             self.assertEqual(rc, 2)
             self.assertIn("non-loopback", buf.getvalue())
+
+    def test_cli_preflight_collects_audit_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            ios = FakeAdapter(
+                "ios",
+                [DeviceInfo("ios", "SIM-1", "iPhone 18 Pro", "Booted", "27.2", runtime_id="SIM-1")],
+            )
+            android = FakeAdapter(
+                "android",
+                [DeviceInfo("android", "Example_AVD_1", "Example_AVD_1", "Shutdown", "Android 15")],
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = run_cli(
+                    ["preflight", "--platform", "ios"],
+                    cfg=cfg,
+                    adapters={"ios": ios, "android": android},
+                    free_pct_fn=lambda: 60,
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("Booted devices:", buf.getvalue())
+            self.assertIn("OK to boot one more ios device.", buf.getvalue())
+            self.assertEqual(ios.list_booted_calls, 1)
+            self.assertEqual(android.list_booted_calls, 1)
+
+    def test_cli_init_prints_unemitted_failure_without_duplicate_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+
+            def fake_lock_failure(cfg_, adapters_, platform_sel_, count_, on_log=None):
+                if on_log is not None:
+                    on_log("[ios] preparing pool device SIM-1...")
+                return ServiceResult(
+                    ok=False,
+                    exit_code=1,
+                    message="BLOCKED: another mobpool acquire is running (lock x).",
+                )
+
+            buf = io.StringIO()
+            with mock.patch("mobpool.cli.init_pools", fake_lock_failure):
+                with redirect_stdout(buf):
+                    rc = run_cli(["init", "--platform", "ios"], cfg=cfg, adapters={"ios": FakeAdapter("ios", []), "android": FakeAdapter("android", [])})
+            self.assertEqual(rc, 1)
+            self.assertIn("BLOCKED: another mobpool acquire is running", buf.getvalue())
+
+            def fake_emitted_failure(cfg_, adapters_, platform_sel_, count_, on_log=None):
+                if on_log is not None:
+                    on_log("[ios] no free devices found to add to pool.")
+                return ServiceResult(
+                    ok=False,
+                    exit_code=1,
+                    message="[ios] no free devices found to add to pool.",
+                    data={"updated": {}},
+                )
+
+            buf = io.StringIO()
+            with mock.patch("mobpool.cli.init_pools", fake_emitted_failure):
+                with redirect_stdout(buf):
+                    rc = run_cli(["init", "--platform", "ios"], cfg=cfg, adapters={"ios": FakeAdapter("ios", []), "android": FakeAdapter("android", [])})
+            self.assertEqual(rc, 1)
+            self.assertEqual(buf.getvalue().count("no free devices found"), 1)
 
     def test_cli_renew_blocks_foreign_lease_unless_forced(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
