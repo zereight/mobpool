@@ -13,7 +13,7 @@ from contextlib import redirect_stdout
 
 from mobpool.claims import claim_path, write_claim
 from mobpool.gui import create_gui_server, serve_gui, validate_bind_host
-from mobpool.gui_assets import APP_JS, render_index_html
+from mobpool.gui_assets import APP_JS, STYLES_CSS, render_index_html
 from mobpool.platforms.base import DeviceInfo
 from tests.test_claims import make_cfg
 from tests.test_cli import FakeAdapter
@@ -116,6 +116,24 @@ class TestGUI(unittest.TestCase):
             self.assertTrue(needed in APP_JS, f"APP_JS does not read {needed}")
         for stale in ("state.jobs", "owner.remaining_sec"):
             self.assertFalse(stale in APP_JS, f"APP_JS still reads {stale}, which the server never sends")
+
+    def test_fetch_state_clears_error_banner_and_shows_refresh_feedback(self) -> None:
+        html_text = render_index_html("token", "mobpool-gui")
+        self.assertIn('id="refresh-time"', html_text)
+        self.assertIn(".refresh-time", STYLES_CSS)
+
+        start = APP_JS.index("async function fetchState")
+        end = APP_JS.index("async function copyTargetId", start)
+        fetch_state = APP_JS[start:end]
+        # A successful fetch clears a banner left by an earlier failure.
+        success_at = fetch_state.index("const data = await apiGet(url);")
+        clear_at = fetch_state.index('showErrorBanner("")', success_at)
+        self.assertLess(success_at, clear_at)
+        # Forced refreshes show progress; background polls do not toggle it.
+        self.assertIn("if (forceRefresh) setRefreshLoading(true);", fetch_state)
+        self.assertIn("if (forceRefresh) setRefreshLoading(false);", fetch_state)
+        self.assertIn('"Refreshing..."', APP_JS)
+        self.assertIn('"Updated "', APP_JS)
 
     def test_validate_bind_host_allows_loopback_only(self) -> None:
         self.assertEqual(validate_bind_host("127.0.0.1"), "127.0.0.1")

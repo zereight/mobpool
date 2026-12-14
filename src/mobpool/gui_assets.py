@@ -26,6 +26,7 @@ def render_index_html(csrf_token: str, default_owner: str) -> str:
         <span id="status-pill" class="status-pill">Loading...</span>
       </div>
       <div class="topbar-actions">
+        <span id="refresh-time" class="refresh-time" aria-live="polite"></span>
         <button id="btn-refresh" class="btn btn-quiet" type="button" title="Refresh device list">Refresh</button>
       </div>
     </header>
@@ -263,6 +264,13 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.refresh-time {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .btn {
@@ -1171,6 +1179,14 @@ APP_JS = r"""
     );
   }
 
+  function setRefreshLoading(loading) {
+    const btn = document.getElementById("btn-refresh");
+    if (!btn) return;
+    btn.disabled = loading;
+    btn.textContent = loading ? "Refreshing..." : "Refresh";
+    btn.setAttribute("aria-busy", loading ? "true" : "false");
+  }
+
   async function apiGet(path) {
     const resp = await fetch(path, {
       method: "GET",
@@ -1344,9 +1360,11 @@ APP_JS = r"""
   async function fetchState(forceRefresh) {
     if (uiState.inFlight && !forceRefresh) return;
     uiState.inFlight = true;
+    if (forceRefresh) setRefreshLoading(true);
     try {
       const url = forceRefresh ? "/api/state?refresh=1" : "/api/state";
       const data = await apiGet(url);
+      showErrorBanner("");
       const hadState = uiState.state !== null;
       const recentJobs = Array.isArray(data.recent_jobs) ? data.recent_jobs : [];
       if (!hadState) {
@@ -1367,6 +1385,7 @@ APP_JS = r"""
       showErrorBanner("Cannot reach mobpool: " + err.message);
     } finally {
       uiState.inFlight = false;
+      if (forceRefresh) setRefreshLoading(false);
     }
   }
 
@@ -1514,8 +1533,15 @@ APP_JS = r"""
     }
 
     const refreshBtn = document.getElementById("btn-refresh");
-    if (refreshBtn && state.timestamp) {
-      refreshBtn.title = "Refresh device list (updated " + formatTime(state.timestamp) + ")";
+    const refreshTime = document.getElementById("refresh-time");
+    if (state.timestamp) {
+      const updatedAt = formatTime(state.timestamp);
+      if (refreshBtn) {
+        refreshBtn.title = "Refresh device list (updated " + updatedAt + ")";
+      }
+      if (refreshTime) {
+        refreshTime.textContent = "Updated " + updatedAt;
+      }
     }
   }
 
