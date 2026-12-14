@@ -57,20 +57,45 @@ jobs:
           fi
           trap - EXIT
 
-          # Orphan guard: with MOBPOOL_GUI_WATCH_STDIN=1 (what the app sets),
-          # stdin EOF must shut the server down on its own.
-          MOBPOOL_GUI_WATCH_STDIN=1 "$CLI" gui --port 0 --no-open </dev/null >"$LOG" 2>&1 &
-          PID=$!
-          for _ in $(seq 1 75); do
-            kill -0 "$PID" 2>/dev/null || break
-            sleep 0.2
-          done
-          if kill -0 "$PID" 2>/dev/null; then
-            echo "GUI server did not exit on stdin EOF" >&2
-            kill "$PID" 2>/dev/null || true
-            exit 1
-          fi
-          cat "$LOG"
+          # Orphan guard: with MOBPOOL_GUI_WATCH_STDIN=1 (what the app
+          # sets), stdin EOF must shut the server down on its own. This
+          # mirrors the app exactly: stdin is a pipe held open by the
+          # parent, and EOF arrives when the parent goes away. A small
+          # Python driver owns the pipe end so the check does not depend
+          # on shell background-job stdin handling (which differs
+          # between macOS bash 3.2 hosts and runners).
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          cli = "dist/mobpool.app/Contents/Resources/bin/mobpool"
+          env = dict(os.environ, MOBPOOL_GUI_WATCH_STDIN="1")
+          proc = subprocess.Popen(
+              [cli, "gui", "--port", "0", "--no-open"],
+              stdin=subprocess.PIPE,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              env=env,
+              text=True,
+          )
+          try:
+              first = proc.stdout.readline()
+              print("server first line:", first.strip())
+              if "running at" not in first:
+                  proc.kill()
+                  out, _ = proc.communicate(timeout=10)
+                  print("unexpected server output:\n" + out, file=sys.stderr)
+                  sys.exit(1)
+              proc.stdin.close()
+              rc = proc.wait(timeout=15)
+              print(f"server exited on stdin EOF rc={rc}")
+          except subprocess.TimeoutExpired:
+              proc.kill()
+              out, _ = proc.communicate(timeout=10)
+              print("server did not exit on stdin EOF; output:\n" + out, file=sys.stderr)
+              sys.exit(1)
+          PY
       - name: Package app
         run: ditto -c -k --keepParent dist/mobpool.app dist/mobpool-macos.zip
       - uses: actions/upload-artifact@v4

@@ -805,10 +805,24 @@ GUI_WATCH_STDIN_ENV = "MOBPOOL_GUI_WATCH_STDIN"
 
 
 def _watch_stdin_until_eof(stream: Any, on_eof: Callable[[], None]) -> None:
-    """Read `stream` until EOF, then invoke `on_eof` exactly once."""
+    """Read `stream` until EOF, then invoke `on_eof` exactly once.
+
+    Reads go through the raw file descriptor when one is available:
+    nothing else in mobpool reads stdin, and bypassing the buffered
+    reader keeps this daemon thread from holding the stdin lock while
+    the interpreter shuts down after a SIGTERM-driven exit.
+    """
     try:
-        while stream.readline():
-            pass
+        fileno = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        fileno = None
+    try:
+        if fileno is not None and fileno >= 0:
+            while os.read(fileno, 4096):
+                pass
+        else:
+            while stream.readline():
+                pass
     except (OSError, ValueError):
         pass
     on_eof()
