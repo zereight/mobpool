@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -61,6 +63,84 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.app_id, "com.example.env")
             self.assertEqual(cfg.rb_claims_dir, Path("/tmp/env-claims"))
             self.assertEqual(cfg.ios_cap, 1)
+
+    def test_invalid_json_warns_and_falls_back_to_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            (cfg_dir / "config.json").write_text("{not json", encoding="utf-8")
+            err = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {"MOBPOOL_CONFIG_DIR": str(cfg_dir)},
+                clear=True,
+            ):
+                with redirect_stderr(err):
+                    cfg = load_config()
+            self.assertEqual(cfg.ios_cap, 2)
+            self.assertEqual(cfg.default_ttl_sec, 3600)
+            self.assertIn("mobpool: warning:", err.getvalue())
+            self.assertIn("ignoring invalid config file", err.getvalue())
+            self.assertIn(str(cfg_dir), err.getvalue())
+
+    def test_non_object_json_warns_and_falls_back_to_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            (cfg_dir / "config.json").write_text("[1, 2, 3]", encoding="utf-8")
+            err = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {"MOBPOOL_CONFIG_DIR": str(cfg_dir)},
+                clear=True,
+            ):
+                with redirect_stderr(err):
+                    cfg = load_config()
+            self.assertEqual(cfg.ios_cap, 2)
+            self.assertIn("expected a JSON object", err.getvalue())
+
+    def test_invalid_int_values_warn_and_use_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"ios_cap": "three", "android_cap": 1.5}),
+                encoding="utf-8",
+            )
+            err = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "MOBPOOL_CONFIG_DIR": str(cfg_dir),
+                    "MOBPOOL_TOTAL_CAP": "banana",
+                },
+                clear=True,
+            ):
+                with redirect_stderr(err):
+                    cfg = load_config()
+            self.assertEqual(cfg.ios_cap, 2)
+            self.assertEqual(cfg.android_cap, 1)
+            self.assertEqual(cfg.total_cap, 2)
+            self.assertIn("ios_cap", err.getvalue())
+            self.assertIn("android_cap", err.getvalue())
+            self.assertIn("MOBPOOL_TOTAL_CAP", err.getvalue())
+
+    def test_valid_config_produces_no_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"ios_cap": 3, "android_cap": "1", "total_cap": ""}),
+                encoding="utf-8",
+            )
+            err = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {"MOBPOOL_CONFIG_DIR": str(cfg_dir)},
+                clear=True,
+            ):
+                with redirect_stderr(err):
+                    cfg = load_config()
+            self.assertEqual(cfg.ios_cap, 3)
+            self.assertEqual(cfg.android_cap, 1)
+            self.assertEqual(cfg.total_cap, 2)
+            self.assertEqual(err.getvalue(), "")
 
 
 if __name__ == "__main__":
