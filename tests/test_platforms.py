@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from mobpool.platforms.android import (
+    AndroidAdapter,
     parse_adb_emulators,
     parse_avd_name_output,
     parse_qemu_metrics,
@@ -18,7 +19,7 @@ from mobpool.platforms.ios import (
     parse_ios_runtime_rank,
     select_ios_pool_candidates,
 )
-from mobpool.platforms.base import DeviceInfo
+from mobpool.platforms.base import DeviceInfo, find_tool
 from tests.test_claims import make_cfg
 
 
@@ -69,6 +70,54 @@ class TestPlatformHelpers(unittest.TestCase):
         rss, cpu = parse_qemu_metrics(ps_out, "Example_AVD_1")
         self.assertEqual(rss, 2048000 * 1024)
         self.assertAlmostEqual(cpu, 12.5)
+
+    def test_find_tool_falls_back_to_extra_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "faketool"
+            tool.write_text("#!/bin/sh\n", encoding="utf-8")
+            tool.chmod(0o755)
+            self.assertEqual(
+                find_tool("faketool", which=lambda name: None, fallback_dirs=(tmp,)),
+                str(tool),
+            )
+            tool.chmod(0o644)
+            self.assertIsNone(
+                find_tool("faketool", which=lambda name: None, fallback_dirs=(tmp,))
+            )
+            self.assertEqual(
+                find_tool(
+                    "faketool",
+                    which=lambda name: "/from/path/faketool",
+                    fallback_dirs=(tmp,),
+                ),
+                "/from/path/faketool",
+            )
+
+    def test_ios_adapter_uses_resolved_simslim_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            adapter = IOSAdapter(cfg)
+            with patch(
+                "mobpool.platforms.ios.find_simslim", return_value="/fake/bin/simslim"
+            ), patch("mobpool.platforms.ios.shutil.which", return_value="/usr/bin/xcrun"):
+                ok, _ = adapter.is_available()
+                self.assertTrue(ok)
+                self.assertEqual(adapter._simslim_cmd(), "/fake/bin/simslim")
+                capable, _ = adapter.slim_capability()
+                self.assertTrue(capable)
+
+    def test_android_adapter_uses_fallback_tool_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            with patch(
+                "mobpool.platforms.android.find_tool",
+                side_effect=lambda name, **kwargs: f"/fake/{name}",
+            ):
+                adapter = AndroidAdapter(cfg)
+            self.assertEqual(adapter.adb, "/fake/adb")
+            self.assertEqual(adapter.avdslim, "/fake/avdslim")
+            capable, _ = adapter.slim_capability()
+            self.assertTrue(capable)
 
     def test_ios_slim_device_auto_preserves_boot_state_for_shutdown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,0 +1,80 @@
+name: macOS App
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# macOS runners are slow; never queue a second build for the same ref.
+concurrency:
+  group: macos-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build mobpool.app
+        run: python3 scripts/build_macos_app.py
+      - name: Smoke test bundle, CLI wrapper, and GUI server
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=dist/mobpool.app
+          CLI="$APP/Contents/Resources/bin/mobpool"
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --verify "$APP"
+          test -x "$APP/Contents/MacOS/Mobpool"
+          "$CLI" --help >/dev/null
+          "$CLI" gui --help >/dev/null
+
+          # GUI server: real startup, HTTP 200, then SIGTERM must stop it.
+          LOG=$(mktemp)
+          "$CLI" gui --port 0 --no-open >"$LOG" 2>&1 &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true' EXIT
+          URL=""
+          for _ in $(seq 1 75); do
+            URL=$(sed -n 's/.*running at \(http[^ ]*\).*/\1/p' "$LOG" | head -1)
+            [ -n "$URL" ] && break
+            sleep 0.2
+          done
+          cat "$LOG"
+          test -n "$URL"
+          curl -fsS "$URL" >/dev/null
+          kill -TERM "$PID"
+          for _ in $(seq 1 50); do
+            kill -0 "$PID" 2>/dev/null || break
+            sleep 0.2
+          done
+          if kill -0 "$PID" 2>/dev/null; then
+            echo "GUI server did not exit on SIGTERM" >&2
+            exit 1
+          fi
+          trap - EXIT
+
+          # Orphan guard: with MOBPOOL_GUI_WATCH_STDIN=1 (what the app sets),
+          # stdin EOF must shut the server down on its own.
+          MOBPOOL_GUI_WATCH_STDIN=1 "$CLI" gui --port 0 --no-open </dev/null >"$LOG" 2>&1 &
+          PID=$!
+          for _ in $(seq 1 75); do
+            kill -0 "$PID" 2>/dev/null || break
+            sleep 0.2
+          done
+          if kill -0 "$PID" 2>/dev/null; then
+            echo "GUI server did not exit on stdin EOF" >&2
+            kill "$PID" 2>/dev/null || true
+            exit 1
+          fi
+          cat "$LOG"
+      - name: Package app
+        run: ditto -c -k --keepParent dist/mobpool.app dist/mobpool-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mobpool-macos
+          path: dist/mobpool-macos.zip
+          if-no-files-found: error

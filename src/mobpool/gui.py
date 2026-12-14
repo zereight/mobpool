@@ -9,8 +9,11 @@ import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import secrets
+import signal
 import socket
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -795,6 +798,22 @@ def create_gui_server(
     return MobpoolHTTPServer((bind_host, port), controller, bind_host=bind_host)
 
 
+# Set to "1" by the macOS app wrapper: the GUI exits when its stdin pipe
+# reaches EOF, which happens when the parent app dies for any reason
+# (including SIGKILL, where no termination handler can run).
+GUI_WATCH_STDIN_ENV = "MOBPOOL_GUI_WATCH_STDIN"
+
+
+def _watch_stdin_until_eof(stream: Any, on_eof: Callable[[], None]) -> None:
+    """Read `stream` until EOF, then invoke `on_eof` exactly once."""
+    try:
+        while stream.readline():
+            pass
+    except (OSError, ValueError):
+        pass
+    on_eof()
+
+
 def serve_gui(
     cfg: MobpoolConfig,
     adapters: dict[str, PlatformAdapter] | None = None,
@@ -832,10 +851,51 @@ def serve_gui(
             webbrowser.open(server.url)
         except Exception:
             pass
+
+    shutdown_started = threading.Event()
+
+    def _stop() -> None:
+        # shutdown() must run outside the serve_forever thread.
+        if shutdown_started.is_set():
+            return
+        shutdown_started.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    previous_sigterm: Any = None
+    if threading.current_thread() is threading.main_thread():
+
+        def _handle_sigterm(signum: int, frame: Any) -> None:
+            print("\nStopping mobpool GUI...", flush=True)
+            _stop()
+
+        try:
+            previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        except (OSError, ValueError):
+            previous_sigterm = None
+
+    stdin_stream = getattr(sys, "stdin", None)
+    isatty = getattr(stdin_stream, "isatty", None)
+    if (
+        os.environ.get(GUI_WATCH_STDIN_ENV) == "1"
+        and stdin_stream is not None
+        and not (callable(isatty) and isatty())
+    ):
+        watch_stream = getattr(stdin_stream, "buffer", stdin_stream)
+        threading.Thread(
+            target=_watch_stdin_until_eof,
+            args=(watch_stream, _stop),
+            daemon=True,
+        ).start()
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping mobpool GUI...")
     finally:
+        if previous_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            except (OSError, ValueError):
+                pass
         server.server_close()
     return 0

@@ -5,19 +5,18 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import time
 
 from mobpool.config import MobpoolConfig
-from mobpool.platforms.base import DeviceInfo
+from mobpool.platforms.base import DeviceInfo, find_tool
 
 
 _ADB_DEVICE_RE = re.compile(r"^(emulator-\d+)\s+(\S+)")
 
 
 def find_android_tool(name: str, subdirs: tuple[str, ...]) -> str | None:
-    direct = shutil.which(name)
+    direct = find_tool(name)
     if direct:
         return direct
     sdk_roots = [
@@ -94,7 +93,7 @@ class AndroidAdapter:
         self.cfg = cfg
         self.adb = find_android_tool("adb", ("platform-tools",))
         self.emulator = find_android_tool("emulator", ("emulator",))
-        self.avdslim = shutil.which("avdslim")
+        self.avdslim = find_tool("avdslim")
 
     def is_available(self) -> tuple[bool, str]:
         if not self.adb:
