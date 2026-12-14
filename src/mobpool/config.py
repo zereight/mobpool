@@ -6,7 +6,12 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Any
+
+
+def _warn(message: str) -> None:
+    print(f"mobpool: warning: {message}", file=sys.stderr)
 
 
 def _load_local_file(path: Path) -> dict[str, Any]:
@@ -14,9 +19,13 @@ def _load_local_file(path: Path) -> dict[str, Any]:
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        _warn(f"ignoring invalid config file {path}: {exc}")
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        _warn(f"ignoring config file {path}: expected a JSON object.")
+        return {}
+    return data
 
 
 def _resolve_int(name: str, file_cfg: dict[str, Any], key: str, default: int) -> int:
@@ -25,6 +34,10 @@ def _resolve_int(name: str, file_cfg: dict[str, Any], key: str, default: int) ->
         try:
             return int(raw)
         except ValueError:
+            _warn(
+                f"ignoring invalid {name}={raw!r}: not an integer; "
+                f"using default {default}."
+            )
             return default
     val = file_cfg.get(key)
     if isinstance(val, int) and not isinstance(val, bool):
@@ -33,7 +46,16 @@ def _resolve_int(name: str, file_cfg: dict[str, Any], key: str, default: int) ->
         try:
             return int(val.strip())
         except ValueError:
+            _warn(
+                f"ignoring invalid {key}={val!r} in config file: "
+                f"not an integer; using default {default}."
+            )
             return default
+    if val is not None and not (isinstance(val, str) and not val.strip()):
+        _warn(
+            f"ignoring invalid {key}={val!r} in config file: "
+            f"expected an integer; using default {default}."
+        )
     return default
 
 
