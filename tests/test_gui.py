@@ -3,16 +3,25 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from contextlib import redirect_stdout
+from unittest.mock import patch
 
 from mobpool.claims import claim_path, write_claim
-from mobpool.gui import create_gui_server, serve_gui, validate_bind_host
+from mobpool.gui import (
+    GUI_WATCH_STDIN_ENV,
+    _watch_stdin_until_eof,
+    create_gui_server,
+    serve_gui,
+    validate_bind_host,
+)
 from mobpool.gui_assets import APP_JS, STYLES_CSS, render_index_html
 from mobpool.platforms.base import DeviceInfo
 from tests.test_claims import make_cfg
@@ -531,6 +540,56 @@ class TestGUI(unittest.TestCase):
                 self.assertIn("already in use", buf2.getvalue())
             finally:
                 holder.server_close()
+
+    def test_stdin_watcher_waits_for_eof_then_calls_back(self) -> None:
+        read_fd, write_fd = os.pipe()
+        stream = os.fdopen(read_fd, "rb")
+        called = threading.Event()
+        watcher = threading.Thread(
+            target=_watch_stdin_until_eof, args=(stream, called.set), daemon=True
+        )
+        watcher.start()
+        try:
+            os.write(write_fd, b"hello\n")
+            self.assertFalse(called.wait(timeout=0.3))
+        finally:
+            os.close(write_fd)
+        self.assertTrue(called.wait(timeout=5.0))
+        watcher.join(timeout=5.0)
+        self.assertFalse(watcher.is_alive())
+
+    def test_serve_gui_exits_when_watched_stdin_reaches_eof(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            adapters = {
+                "ios": FakeAdapter("ios", []),
+                "android": FakeAdapter("android", []),
+            }
+            read_fd, write_fd = os.pipe()
+            stdin_stream = os.fdopen(read_fd, "rb")
+            result: dict[str, int] = {}
+            thread = threading.Thread(
+                target=lambda: result.__setitem__(
+                    "rc",
+                    serve_gui(
+                        cfg,
+                        adapters=adapters,
+                        host="127.0.0.1",
+                        port=0,
+                        open_browser=False,
+                    ),
+                ),
+                daemon=True,
+            )
+            with patch.dict(os.environ, {GUI_WATCH_STDIN_ENV: "1"}), patch.object(
+                sys, "stdin", stdin_stream
+            ):
+                thread.start()
+                os.close(write_fd)
+                thread.join(timeout=10.0)
+            stdin_stream.close()
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(result.get("rc"), 0)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,31 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+import os
+from pathlib import Path
+import shutil
+from typing import Callable, Protocol
+
+# Finder/Spotlight launches get a minimal PATH (no Homebrew), so tools
+# installed by Homebrew must still be found by absolute path.
+TOOL_FALLBACK_DIRS: tuple[str, ...] = ("/opt/homebrew/bin", "/usr/local/bin")
+
+
+def find_tool(
+    name: str,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    fallback_dirs: tuple[str, ...] = TOOL_FALLBACK_DIRS,
+) -> str | None:
+    """Resolve `name` on PATH, falling back to standard Homebrew dirs."""
+    direct = which(name)
+    if direct:
+        return direct
+    for directory in fallback_dirs:
+        candidate = Path(directory) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,12 @@ import shutil
 import subprocess
 
 from mobpool.config import MobpoolConfig
-from mobpool.platforms.base import DeviceInfo
+from mobpool.platforms.base import DeviceInfo, find_tool
+
+
+def find_simslim() -> str | None:
+    """Locate simslim on PATH or in standard Homebrew dirs (Finder PATH)."""
+    return find_tool("simslim")
 
 
 _IOS_RUNTIME_RE = re.compile(
@@ -72,15 +77,18 @@ class IOSAdapter:
     def __init__(self, cfg: MobpoolConfig) -> None:
         self.cfg = cfg
 
+    def _simslim_cmd(self) -> str:
+        return find_simslim() or "simslim"
+
     def is_available(self) -> tuple[bool, str]:
         if not shutil.which("xcrun"):
             return False, "missing xcrun (install Xcode)"
-        if not shutil.which("simslim"):
+        if not find_simslim():
             return False, "missing simslim (brew install mobai-app/tap/simslim)"
         return True, "ok"
 
     def slim_capability(self) -> tuple[bool, str]:
-        if shutil.which("simslim"):
+        if find_simslim():
             return True, "simslim"
         return False, "simslim not installed"
 
@@ -97,11 +105,11 @@ class IOSAdapter:
             return {}
 
     def _simslim_snapshot(self) -> dict[str, dict[str, object]]:
-        if not shutil.which("simslim"):
+        if not find_simslim():
             return {}
         try:
             proc = subprocess.run(
-                ["simslim", "top", "--json"],
+                [self._simslim_cmd(), "top", "--json"],
                 capture_output=True,
                 text=True,
                 timeout=25,
@@ -187,7 +195,7 @@ class IOSAdapter:
     def prepare_pool_device(self, device_id: str) -> None:
         subprocess.run(
             [
-                "simslim",
+                self._simslim_cmd(),
                 "on",
                 device_id,
                 "--except",
@@ -206,7 +214,7 @@ class IOSAdapter:
         if preserve_boot_state is None:
             state = self._device_state(device_id)
             preserve_boot_state = state is not None and state != "Booted"
-        cmd = ["simslim", "on", device_id, "--except", self.cfg.simslim_except]
+        cmd = [self._simslim_cmd(), "on", device_id, "--except", self.cfg.simslim_except]
         if preserve_boot_state:
             cmd.append("--preserve-boot-state")
         proc = subprocess.run(
@@ -221,7 +229,7 @@ class IOSAdapter:
 
     def boot_and_slim(self, device_id: str) -> str:
         boot = subprocess.run(
-            ["simslim", "boot", device_id],
+            [self._simslim_cmd(), "boot", device_id],
             capture_output=True,
             text=True,
             timeout=120,
@@ -229,7 +237,7 @@ class IOSAdapter:
         if boot.returncode != 0:
             raise RuntimeError(boot.stderr.strip() or f"simslim boot failed for {device_id}")
         verify = subprocess.run(
-            ["simslim", "verify", device_id, "--except", self.cfg.simslim_except],
+            [self._simslim_cmd(), "verify", device_id, "--except", self.cfg.simslim_except],
             capture_output=True,
             text=True,
             timeout=60,
@@ -249,7 +257,7 @@ class IOSAdapter:
                 timeout=30,
             )
         proc = subprocess.run(
-            ["simslim", "shutdown", device_id],
+            [self._simslim_cmd(), "shutdown", device_id],
             capture_output=True,
             text=True,
             timeout=60,

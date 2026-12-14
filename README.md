@@ -278,6 +278,27 @@ Press `Ctrl+C` in the terminal to stop the local server.
 - **Same guardrails as the CLI**: Every action goes through the shared `service.py` layer, enforcing atomic boot locks, concurrency caps, the macOS free-memory floor, and ownership checks. Foreign-owned devices (whether running or shut down) cannot be pinned or slimmed without explicit confirmation, and pinning an already-booted device never triggers a forced reboot.
 - **Loopback-only & CSRF-protected**: Refuses non-loopback `--host` values, sends a strict CSP header, and validates `Host`, `Origin`, `Sec-Fetch-Site`, and a per-session `X-Mobpool-Token` header on every mutating request.
 
+### macOS App (`Mobpool.app`, optional)
+
+`Mobpool.app` hosts the same dashboard in a native window and bundles the CLI as a zipapp. No Python runtime is bundled: a Python 3.10+ interpreter is discovered at launch, and the app is ad-hoc signed (not notarized) for the host architecture (Apple Silicon).
+
+```bash
+# Build dist/mobpool.app on macOS
+python3 scripts/build_macos_app.py
+open dist/mobpool.app
+
+# A copy downloaded from CI artifacts carries a Gatekeeper quarantine flag; clear it once:
+xattr -dr com.apple.quarantine dist/mobpool.app
+
+# Optional: put the bundled CLI on PATH for agents/scripts.
+# This links the CLI wrapper, never the GUI binary: bare `mobpool` still means `audit`.
+ln -sf "$PWD/dist/mobpool.app/Contents/Resources/bin/mobpool" ~/.local/bin/mobpool
+```
+
+- **Python discovery**: `MOBPOOL_PYTHON` override, then Homebrew (`/opt/homebrew/bin/python3`, `/usr/local/bin/python3`), the python.org framework, then `PATH`; `/usr/bin/python3` is last and only accepted when it reports 3.10+. With no qualifying interpreter the app shows an alert with install guidance instead of failing silently.
+- **Lifetime**: quitting the app — even force-quit — stops the bundled GUI server, so no orphan server process is left behind.
+- **CI**: `.github/workflows/macos-app.yml` builds the app for every PR and `main` push, smoke-tests the CLI wrapper and GUI server (HTTP response, `SIGTERM` shutdown, stdin-EOF shutdown), and uploads `mobpool-macos.zip` as a workflow artifact. GitHub Release publishing and notarization are not part of v1.
+
 ---
 
 ## Configuration
@@ -345,8 +366,12 @@ mobpool/
 ├── .githooks/pre-commit         # Blocks commits that stage this machine's device IDs
 ├── bin/mobpool                  # Executable CLI entrypoint
 ├── docs/assets/                 # README dashboard screenshot & demo GIF
+├── macos/
+│   ├── MobpoolApp.swift         # GUI app shell (AppKit + WKWebView)
+│   └── mobpool-cli.sh           # Bundled CLI wrapper (copied into the .app)
 ├── pyproject.toml               # Python 3.10+ packaging (zero dependencies)
 ├── scripts/
+│   ├── build_macos_app.py       # Builds dist/mobpool.app (zipapp + swiftc + ad-hoc sign)
 │   └── check_no_device_ids.py   # Device-ID check the pre-commit hook runs
 ├── skill/SKILL.md               # Drop-in AI agent skill instructions
 ├── src/mobpool/
