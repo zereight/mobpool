@@ -14,9 +14,9 @@ from mobpool.memory import mac_free_memory_pct
 from mobpool.platforms.base import PlatformAdapter
 from mobpool.service import (
     acquire_device,
-    check_preflight,
     collect_audit,
     default_adapters,
+    evaluate_preflight_report,
     init_pools,
     platforms_for,
     release_device,
@@ -32,9 +32,23 @@ def cmd_init(
     platform_sel: str,
     count: int | None,
 ) -> int:
-    result = init_pools(cfg, adapters, platform_sel, count, on_log=print)
-    if not result.ok and result.message and not result.data.get("updated"):
-        pass
+    printed: list[str] = []
+
+    def _log(line: str) -> None:
+        printed.append(line)
+        print(line)
+
+    result = init_pools(cfg, adapters, platform_sel, count, on_log=_log)
+    if (
+        not result.ok
+        and result.message
+        and result.message not in printed
+        and result.message != "\n".join(printed)
+    ):
+        # init_pools streams progress through on_log; only surface failures
+        # it did not emit (e.g. a lock timeout while saving pools) without
+        # repeating lines that were already shown.
+        print(result.message)
     return result.exit_code
 
 
@@ -49,7 +63,15 @@ def cmd_audit(
     if as_json:
         print(json.dumps(report, indent=2))
         return 0
+    _print_audit_report(cfg, platform_sel, report)
+    return 0
 
+
+def _print_audit_report(
+    cfg: MobpoolConfig,
+    platform_sel: str,
+    report: dict[str, object],
+) -> None:
     rows = report["devices"]
     assert isinstance(rows, list)
     total_ram = sum(int(item["ram_bytes"]) for item in rows)
@@ -97,40 +119,6 @@ def cmd_audit(
     free_pct = report["free_memory_pct"]
     free_label = f"{free_pct}%" if free_pct is not None else "unknown"
     print(f"Mac memory free: {free_label} (floor {cfg.min_free_pct}%)")
-    return 0
-
-
-def _check_preflight(
-    cfg: MobpoolConfig,
-    adapters: dict[str, PlatformAdapter],
-    platform: str,
-    free_pct_fn: Callable[[], int | None],
-) -> tuple[bool, str]:
-    report = _collect_audit(cfg, adapters, "all", free_pct_fn)
-    counts = report["counts"]
-    assert isinstance(counts, dict)
-    total_booted = int(report["total_booted"])
-    plat_booted = int(counts.get(platform, 0))
-    plat_cap = _cap_for(cfg, platform)
-
-    if plat_booted >= plat_cap:
-        return (
-            False,
-            f"BLOCKED: {plat_booted} {platform} device(s) booted, cap is {plat_cap}. "
-            "Reuse one you own, wait, or shut down an orphan.",
-        )
-    if total_booted >= cfg.total_cap:
-        return (
-            False,
-            f"BLOCKED: {total_booted} total devices booted, machine cap is {cfg.total_cap}.",
-        )
-    free_pct = report["free_memory_pct"]
-    if isinstance(free_pct, int) and free_pct < cfg.min_free_pct:
-        return (
-            False,
-            f"BLOCKED: only {free_pct}% memory free (floor {cfg.min_free_pct}%).",
-        )
-    return True, f"OK to boot one more {platform} device."
 
 
 def cmd_preflight(
@@ -139,8 +127,9 @@ def cmd_preflight(
     platform: str,
     free_pct_fn: Callable[[], int | None],
 ) -> int:
-    cmd_audit(cfg, adapters, "all", as_json=False, free_pct_fn=free_pct_fn)
-    ok, reasons, _report = check_preflight(cfg, adapters, platform, free_pct_fn)
+    report = collect_audit(cfg, adapters, "all", free_pct_fn)
+    _print_audit_report(cfg, "all", report)
+    ok, reasons = evaluate_preflight_report(cfg, platform, report)
     if ok:
         print(f"OK to boot one more {platform} device.")
     else:

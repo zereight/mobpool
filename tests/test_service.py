@@ -240,6 +240,33 @@ class TestService(unittest.TestCase):
             self.assertFalse(again.ok)
             self.assertIn("already booted", again.message)
 
+    def test_acquire_does_not_collect_metrics_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(root)
+            ios = FakeAdapter("ios", [DeviceInfo("ios", "SIM-1", "iPhone 18 Pro", "Shutdown", "27.2")])
+            android = FakeAdapter("android", [DeviceInfo("android", "Example_AVD_1", "Example_AVD_1", "Shutdown", "Android 15")])
+            adapters = {"ios": ios, "android": android}
+            set_pool_membership(cfg, adapters, "ios", "SIM-1", True, prepare=False)
+
+            for adapter in (ios, android):
+                adapter.list_available_calls = 0
+                adapter.list_booted_calls = 0
+
+            result = acquire_device(
+                cfg,
+                adapters,
+                platform="ios",
+                ttl_sec=600,
+                owner="task-a",
+                free_pct_fn=lambda: 60,
+            )
+            self.assertTrue(result.ok, result.message)
+            self.assertEqual(ios.list_booted_calls, 0)
+            self.assertEqual(android.list_booted_calls, 0)
+            self.assertGreaterEqual(ios.list_available_calls, 1)
+            self.assertGreaterEqual(android.list_available_calls, 1)
+
     def test_acquire_handles_unavailable_backend_and_lock_contention(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

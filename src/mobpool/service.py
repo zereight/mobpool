@@ -364,6 +364,84 @@ def collect_dashboard_state(
     }
 
 
+def _preflight_reasons(
+    cfg: MobpoolConfig,
+    platform: str,
+    *,
+    counts: dict[str, int],
+    unavailable: dict[str, str],
+    free_pct: int | None,
+) -> list[str]:
+    reasons: list[str] = []
+    if platform in unavailable:
+        reasons.append(f"{platform} backend unavailable: {unavailable[platform]}")
+
+    total_booted = sum(counts.values())
+    plat_booted = int(counts.get(platform, 0))
+    plat_cap = cap_for(cfg, platform)
+
+    if total_booted >= cfg.total_cap:
+        reasons.append(
+            f"total cap reached ({total_booted}/{cfg.total_cap} booted across iOS + Android)"
+        )
+    if plat_booted >= plat_cap:
+        reasons.append(f"{platform} cap reached ({plat_booted}/{plat_cap} booted)")
+
+    if isinstance(free_pct, int) and free_pct < cfg.min_free_pct:
+        reasons.append(
+            f"Mac free memory {free_pct}% is below floor {cfg.min_free_pct}%"
+        )
+
+    return reasons
+
+
+def evaluate_preflight_report(
+    cfg: MobpoolConfig,
+    platform: str,
+    report: dict[str, object],
+) -> tuple[bool, list[str]]:
+    """Evaluate preflight reasons from an existing collect_audit() report."""
+    unavailable = report["unavailable"]
+    assert isinstance(unavailable, dict)
+    counts_raw = report["counts"]
+    assert isinstance(counts_raw, dict)
+    counts = {str(key): int(value) for key, value in counts_raw.items()}  # type: ignore[arg-type]
+    free_pct = report["free_memory_pct"]
+    reasons = _preflight_reasons(
+        cfg,
+        platform,
+        counts=counts,
+        unavailable={str(key): str(value) for key, value in unavailable.items()},
+        free_pct=free_pct if isinstance(free_pct, int) else None,  # type: ignore[arg-type]
+    )
+    return len(reasons) == 0, reasons
+
+
+def _collect_boot_snapshot(
+    adapters: dict[str, PlatformAdapter],
+) -> tuple[dict[str, int], dict[str, str], dict[str, list[DeviceInfo]]]:
+    """Boot counts from list_available() only, without any metrics snapshot.
+
+    Both adapters report state="Booted" from list_available() (simctl for
+    iOS, the ADB booted-serial map for Android), so callers that only need
+    boot counts do not pay for simslim top / ps metric collection.
+    """
+    counts: dict[str, int] = {"ios": 0, "android": 0}
+    unavailable: dict[str, str] = {}
+    available_by_platform: dict[str, list[DeviceInfo]] = {}
+    for plat in ("ios", "android"):
+        adapter = adapters[plat]
+        ok, reason = adapter.is_available()
+        if not ok:
+            unavailable[plat] = reason
+            available_by_platform[plat] = []
+            continue
+        devices = list(adapter.list_available())
+        available_by_platform[plat] = devices
+        counts[plat] = sum(1 for dev in devices if dev.state == "Booted")
+    return counts, unavailable, available_by_platform
+
+
 def check_preflight(
     cfg: MobpoolConfig,
     adapters: dict[str, PlatformAdapter],
@@ -381,32 +459,8 @@ def check_preflight(
         match_workspace=match_workspace,
         self_owners=self_owners,
     )
-    reasons: list[str] = []
-    unavailable = report["unavailable"]
-    assert isinstance(unavailable, dict)
-    if platform in unavailable:
-        reasons.append(f"{platform} backend unavailable: {unavailable[platform]}")
-
-    counts = report["counts"]
-    assert isinstance(counts, dict)
-    total_booted = int(report["total_booted"])  # type: ignore[arg-type]
-    plat_booted = int(counts.get(platform, 0))
-    plat_cap = cap_for(cfg, platform)
-
-    if total_booted >= cfg.total_cap:
-        reasons.append(
-            f"total cap reached ({total_booted}/{cfg.total_cap} booted across iOS + Android)"
-        )
-    if plat_booted >= plat_cap:
-        reasons.append(f"{platform} cap reached ({plat_booted}/{plat_cap} booted)")
-
-    free_pct = report["free_memory_pct"]
-    if isinstance(free_pct, int) and free_pct < cfg.min_free_pct:
-        reasons.append(
-            f"Mac free memory {free_pct}% is below floor {cfg.min_free_pct}%"
-        )
-
-    return len(reasons) == 0, reasons, report
+    ok, reasons = evaluate_preflight_report(cfg, platform, report)
+    return ok, reasons, report
 
 
 def init_pools(
@@ -611,15 +665,20 @@ def acquire_device(
 
     try:
         with acquire_lock(cfg.lock_dir):
-            preflight_ok, reasons, _report = check_preflight(
-                cfg,
-                adapters,
-                platform,
-                free_pct_fn,
-                match_workspace=match_workspace,
-                self_owners=self_owners,
+            # Lightweight preflight under the lock: boot counts only, no
+            # metrics snapshot (state comes from list_available()).
+            prune_expired_claims(cfg)
+            boot_counts, unavailable, available_by_platform = (
+                _collect_boot_snapshot(adapters)
             )
-            if not preflight_ok:
+            reasons = _preflight_reasons(
+                cfg,
+                platform,
+                counts=boot_counts,
+                unavailable=unavailable,
+                free_pct=free_pct_fn(),
+            )
+            if reasons:
                 return ServiceResult(
                     ok=False,
                     exit_code=1,
@@ -629,10 +688,13 @@ def acquire_device(
 
             pools = load_pools(cfg)
             pool_ids = pools.get(platform, [])
-            booted_ids = {d.device_id for d in adapter.list_booted()}
+            target_available = available_by_platform[platform]
+            booted_ids = {
+                d.device_id for d in target_available if d.state == "Booted"
+            }
 
             if device_id is not None:
-                available = {d.device_id: d for d in adapter.list_available()}
+                available = {d.device_id: d for d in target_available}
                 target_dev = available.get(device_id)
                 if target_dev is None:
                     return ServiceResult(
