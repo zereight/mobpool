@@ -10,6 +10,11 @@ event log written by :mod:`mobpool.events`:
   start time must match, so a reused pid does not count),
 * nobody owns the device any more and the target app is not running.
 
+Only the most recent lease counts: the events from the last ``acquire``
+on.  A lease that was released on purpose leaves no open lease to
+expire, so such a device is kept even when it was booted again outside
+mobpool afterwards.
+
 Nothing here changes a device, a lease or a pool.  The report only
 labels devices; acting on it is a separate, explicit step.
 """
@@ -22,12 +27,19 @@ from typing import Any, Mapping
 
 from mobpool.claims import resolve_owner
 from mobpool.config import MobpoolConfig
-from mobpool.events import EVENT_ACQUIRE, EVENT_STALE_SEEN, append_event, read_events
+from mobpool.events import (
+    EVENT_ACQUIRE,
+    EVENT_RELEASE,
+    EVENT_STALE_SEEN,
+    append_event,
+    read_events,
+)
 from mobpool.platforms.base import PlatformAdapter
 from mobpool.pool_store import load_pools
 from mobpool.procs import (
     AncestorProcess,
     ProcessRow,
+    alive_ancestor_commands,
     alive_ancestors,
     read_process_table,
 )
@@ -43,6 +55,7 @@ REASON_NO_EXPIRY = "no expiry record"
 REASON_NOT_EXPIRED = "lease not expired"
 REASON_NO_ANCESTORS = "no ancestor record"
 REASON_ANCESTOR_ALIVE = "ancestor alive"
+REASON_RELEASED = "released"
 
 
 def _platforms_for(selection: str) -> list[str]:
@@ -66,6 +79,7 @@ class StaleRow:
     expired_ago_min: float | None = None
     ancestors_alive: int | None = None
     ancestors_total: int | None = None
+    ancestors_alive_commands: tuple[str, ...] = ()
     app_running: bool = False
     owner_source: str = ""
     owner_label: str = ""
@@ -85,6 +99,7 @@ class StaleRow:
             "expired_ago_min": self.expired_ago_min,
             "ancestors_alive": self.ancestors_alive,
             "ancestors_total": self.ancestors_total,
+            "ancestors_alive_commands": list(self.ancestors_alive_commands),
             "app_running": self.app_running,
             "owner_source": self.owner_source,
             "owner_label": self.owner_label,
@@ -103,8 +118,38 @@ def _ancestors_from_event(event: Mapping[str, Any]) -> tuple[AncestorProcess, ..
     return tuple(parsed)
 
 
+def _lease_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop the report's own records, so a verdict never reads itself.
+
+    ``stale_seen`` lines are written by this very command; counting them
+    would make every device look like its last lease event was a report.
+    """
+    return [
+        event
+        for event in history
+        if str(event.get("event", "")) != EVENT_STALE_SEEN
+    ]
+
+
+def _last_lease_cycle(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The events of the most recent lease, from its ``acquire`` on.
+
+    A device that was released and booted again outside mobpool still
+    carries the expired lease of the cycle before it, so only the last
+    cycle may decide the verdict.
+    """
+    for index in range(len(history) - 1, -1, -1):
+        if str(history[index].get("event", "")) == EVENT_ACQUIRE:
+            return list(history[index:])
+    return list(history)
+
+
 def _history_facts(history: list[dict[str, Any]]) -> dict[str, Any]:
-    """Pull the facts the verdict needs out of one device's event history."""
+    """Pull the facts the verdict needs out of one device's event history.
+
+    Only the most recent lease cycle counts (see :func:`_last_lease_cycle`):
+    its expiry, its recorded ancestors and whether it was released.
+    """
     facts: dict[str, Any] = {
         "last_event": "",
         "last_ts": None,
@@ -113,19 +158,21 @@ def _history_facts(history: list[dict[str, Any]]) -> dict[str, Any]:
         "expires_at": None,
         "ancestors": (),
         "released": False,
+        "has_acquire": False,
     }
     expires_at: float | None = None
-    for event in history:
+    for event in _last_lease_cycle(history):
         name = str(event.get("event", ""))
         ts = event.get("ts")
         if isinstance(ts, (int, float)):
             facts["last_ts"] = float(ts)
             facts["last_event"] = name
         if name == EVENT_ACQUIRE:
+            facts["has_acquire"] = True
             facts["last_owner"] = str(event.get("owner", "") or "")
             facts["last_workspace"] = str(event.get("workspace", "") or "")
             facts["ancestors"] = _ancestors_from_event(event)
-        elif name == "release":
+        elif name == EVENT_RELEASE:
             facts["released"] = True
         raw_expiry = event.get("expires_at")
         if isinstance(raw_expiry, (int, float)):
@@ -197,6 +244,12 @@ def _evaluate_device(
             **common,
         )
 
+    if facts["released"] and facts["has_acquire"]:
+        # The lease of this cycle was handed back on purpose, so there is
+        # no open lease left to expire.  A device booted again outside
+        # mobpool after that is not a stale lease, it is a free device.
+        return _keep(REASON_RELEASED, "released (no open lease)", **common)
+
     expires_at = facts["expires_at"]
     if expires_at is None:
         return _keep(REASON_NO_EXPIRY, "no expiry record", **common)
@@ -216,11 +269,16 @@ def _evaluate_device(
     if not ancestors:
         return _keep(REASON_NO_ANCESTORS, "no ancestor record", **common)
     alive, total = alive_ancestors(ancestors, table)
+    alive_commands = alive_ancestor_commands(ancestors, table)
     common["ancestors_alive"] = alive
     common["ancestors_total"] = total
+    common["ancestors_alive_commands"] = alive_commands
     if alive > 0:
+        detail = f": {', '.join(alive_commands)}" if alive_commands else ""
         return _keep(
-            REASON_ANCESTOR_ALIVE, f"ancestor alive ({alive}/{total})", **common
+            REASON_ANCESTOR_ALIVE,
+            f"ancestor alive ({alive}/{total}{detail})",
+            **common,
         )
 
     return StaleRow(
@@ -274,7 +332,7 @@ def collect_stale(
         for device in booted:
             if device.device_id not in pool_set:
                 continue
-            history = read_events(cfg, device_id=device.device_id)
+            history = _lease_history(read_events(cfg, device_id=device.device_id))
             row = _evaluate_device(
                 cfg,
                 adapter,
@@ -289,9 +347,10 @@ def collect_stale(
             rows.append(row)
 
     if record_events:
+        # Every judgement is recorded, keep and candidate alike, so the
+        # log holds the denominator (how many devices were looked at and
+        # why each one was kept) and not only the interesting half.
         for row in rows:
-            if row.verdict != VERDICT_CANDIDATE:
-                continue
             append_event(
                 cfg,
                 EVENT_STALE_SEEN,
@@ -302,8 +361,11 @@ def collect_stale(
                 expired_ago_min=row.expired_ago_min,
                 ancestors_alive=row.ancestors_alive,
                 ancestors_total=row.ancestors_total,
+                ancestors_alive_commands=list(row.ancestors_alive_commands),
                 app_running=row.app_running,
                 verdict=row.verdict,
+                reason_code=row.reason_code,
+                reason=row.reason,
             )
     return rows
 

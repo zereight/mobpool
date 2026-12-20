@@ -14,6 +14,7 @@ otherwise ignored.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -71,7 +72,16 @@ def append_event(
     path = events_path(cfg)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as handle:
+        # A new log is private (0600): it names workspaces and processes.
+        # An existing file keeps the permissions it already has.
+        created = not path.exists()
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        if created:
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, sort_keys=True) + "\n")
     except Exception as exc:  # noqa: BLE001 - the log must never break a command
         print(

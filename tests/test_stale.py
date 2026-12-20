@@ -24,6 +24,7 @@ from mobpool.stale import (
     REASON_NO_EXPIRY,
     REASON_NO_HISTORY,
     REASON_NOT_EXPIRED,
+    REASON_RELEASED,
     VERDICT_CANDIDATE,
     VERDICT_KEEP,
     collect_stale,
@@ -129,9 +130,60 @@ def acquire_event(
     )
 
 
+def release_event(
+    cfg,
+    device_id: str = "SIM-1",
+    *,
+    owner: str = "agent-a",
+    workspace: str = "/tmp/ws-a",
+) -> None:
+    append_event(
+        cfg,
+        "release",
+        device_id=device_id,
+        platform="ios",
+        owner=owner,
+        workspace=workspace,
+        force=False,
+    )
+
+
+def expire_event(
+    cfg,
+    device_id: str = "SIM-1",
+    *,
+    expires_at: float | None = NOW - 7200.0,
+    owner: str = "agent-a",
+    workspace: str = "/tmp/ws-a",
+) -> None:
+    fields: dict[str, object] = {}
+    if expires_at is not None:
+        fields["expires_at"] = expires_at
+    append_event(
+        cfg,
+        "expire",
+        device_id=device_id,
+        platform="ios",
+        owner=owner,
+        workspace=workspace,
+        **fields,
+    )
+
+
 DEAD_ANCESTORS = [{"pid": 100, "start_time": 1000.0, "command": "mobpool"}]
 ALIVE_TABLE = {100: ProcessRow(100, 1, 1000.0, "mobpool")}
 DEAD_TABLE = {100: ProcessRow(100, 1, 5000.0, "something-else")}
+
+# Nearest process first, like the real ancestry chain.
+THREE_ANCESTORS = [
+    {"pid": 100, "start_time": 1000.0, "command": "/bin/zsh"},
+    {"pid": 101, "start_time": 1000.0, "command": "/usr/bin/pi"},
+    {"pid": 102, "start_time": 1000.0, "command": "/Applications/OpenMausBot Helper"},
+]
+LAST_TWO_ALIVE_TABLE = {
+    101: ProcessRow(101, 100, 1000.0, "/usr/bin/pi"),
+    102: ProcessRow(102, 101, 1000.0, "/Applications/OpenMausBot Helper"),
+}
 
 
 class TestStaleVerdicts(unittest.TestCase):
@@ -232,6 +284,26 @@ class TestStaleVerdicts(unittest.TestCase):
             self.assertEqual(row.ancestors_alive, 1)
             self.assertEqual(row.ancestors_total, 1)
 
+    def test_alive_ancestors_are_named_in_the_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, adapters = make_scenario(Path(tmp))
+            acquire_event(cfg, ancestors=THREE_ANCESTORS)
+            row = self._row(cfg, adapters, LAST_TWO_ALIVE_TABLE)
+            self.assertEqual(row.verdict, VERDICT_KEEP)
+            self.assertEqual(row.reason_code, REASON_ANCESTOR_ALIVE)
+            self.assertEqual(row.ancestors_alive, 2)
+            self.assertEqual(row.ancestors_total, 3)
+            self.assertEqual(
+                row.ancestors_alive_commands, ("pi", "OpenMausBot Helper")
+            )
+            self.assertEqual(
+                row.reason, "ancestor alive (2/3: pi, OpenMausBot Helper)"
+            )
+            self.assertEqual(
+                row.to_dict()["ancestors_alive_commands"],
+                ["pi", "OpenMausBot Helper"],
+            )
+
     def test_expired_lease_with_dead_ancestors_is_a_candidate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg, adapters = make_scenario(Path(tmp))
@@ -256,6 +328,66 @@ class TestStaleVerdicts(unittest.TestCase):
                 record_events=False,
             )
             self.assertEqual([row.device_id for row in rows], ["SIM-1"])
+
+
+class TestReleasedLease(unittest.TestCase):
+    """A lease handed back on purpose is not a stale lease."""
+
+    def _row(self, cfg, adapters, table):
+        rows = collect_stale(
+            cfg,
+            adapters,
+            "all",
+            now=NOW,
+            process_table=table,
+            record_events=False,
+        )
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def test_released_lease_is_kept_when_the_device_is_booted_again(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, adapters = make_scenario(Path(tmp))
+            acquire_event(cfg, ancestors=DEAD_ANCESTORS)
+            release_event(cfg)
+
+            row = self._row(cfg, adapters, DEAD_TABLE)
+            self.assertEqual(row.verdict, VERDICT_KEEP)
+            self.assertEqual(row.reason_code, REASON_RELEASED)
+            self.assertEqual(row.reason, "released (no open lease)")
+            self.assertEqual(row.last_event, "release")
+
+    def test_a_later_lease_is_judged_on_its_own(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, adapters = make_scenario(Path(tmp))
+            acquire_event(cfg, ancestors=DEAD_ANCESTORS)
+            release_event(cfg)
+            acquire_event(cfg, ancestors=DEAD_ANCESTORS, owner="agent-b")
+
+            row = self._row(cfg, adapters, DEAD_TABLE)
+            self.assertEqual(row.verdict, VERDICT_CANDIDATE)
+            self.assertEqual(row.last_owner, "agent-b")
+
+    def test_release_after_expiry_is_still_a_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, adapters = make_scenario(Path(tmp))
+            acquire_event(cfg, ancestors=DEAD_ANCESTORS)
+            expire_event(cfg)
+            release_event(cfg)
+
+            row = self._row(cfg, adapters, DEAD_TABLE)
+            self.assertEqual(row.verdict, VERDICT_KEEP)
+            self.assertEqual(row.reason_code, REASON_RELEASED)
+            self.assertEqual(row.reason, "released (no open lease)")
+
+    def test_release_before_any_acquire_keeps_the_old_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, adapters = make_scenario(Path(tmp))
+            release_event(cfg)
+
+            row = self._row(cfg, adapters, DEAD_TABLE)
+            self.assertEqual(row.verdict, VERDICT_KEEP)
+            self.assertEqual(row.reason_code, REASON_NO_EXPIRY)
 
 
 class TestStaleCommand(unittest.TestCase):
@@ -298,6 +430,7 @@ class TestStaleCommand(unittest.TestCase):
             self.assertEqual(payload["counts"][VERDICT_KEEP], 1)
             rows = {row["device_id"]: row for row in payload["rows"]}
             self.assertEqual(rows["SIM-1"]["verdict"], VERDICT_CANDIDATE)
+            self.assertEqual(rows["SIM-1"]["ancestors_alive_commands"], [])
             self.assertEqual(rows["SIM-2"]["reason_code"], REASON_NO_HISTORY)
 
     def test_candidates_are_logged_as_stale_seen_events(self) -> None:
@@ -314,8 +447,51 @@ class TestStaleCommand(unittest.TestCase):
             self.assertEqual(len(seen), 1)
             self.assertEqual(seen[0]["device_id"], "SIM-1")
             self.assertEqual(seen[0]["verdict"], VERDICT_CANDIDATE)
+            self.assertEqual(seen[0]["reason_code"], VERDICT_CANDIDATE)
+            self.assertIn("no live ancestors", seen[0]["reason"])
             self.assertEqual(seen[0]["ancestors_alive"], 0)
             self.assertEqual(seen[0]["ancestors_total"], 1)
+
+    def test_keep_rows_are_logged_as_stale_seen_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, adapters = make_scenario(root)
+
+            with redirect_stdout(io.StringIO()):
+                run_cli(["stale"], cfg=cfg, adapters=adapters, free_pct_fn=lambda: 60)
+
+            events = read_events(cfg)
+            seen = [e for e in events if e["event"] == EVENT_STALE_SEEN]
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0]["device_id"], "SIM-1")
+            self.assertEqual(seen[0]["verdict"], VERDICT_KEEP)
+            self.assertEqual(seen[0]["reason_code"], REASON_NO_HISTORY)
+            self.assertEqual(seen[0]["reason"], "no history")
+
+    def test_the_log_of_a_previous_run_does_not_change_the_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, adapters = make_scenario(root)
+            acquire_event(cfg, ancestors=DEAD_ANCESTORS)
+
+            for _ in range(2):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    run_cli(
+                        ["stale", "--json"],
+                        cfg=cfg,
+                        adapters=adapters,
+                        free_pct_fn=lambda: 60,
+                    )
+
+            payload = json.loads(buf.getvalue())
+            row = payload["rows"][0]
+            self.assertEqual(row["verdict"], VERDICT_CANDIDATE)
+            self.assertEqual(row["last_event"], "acquire")
+
+            events = read_events(cfg)
+            seen = [e for e in events if e["event"] == EVENT_STALE_SEEN]
+            self.assertEqual(len(seen), 2)
 
 
 if __name__ == "__main__":

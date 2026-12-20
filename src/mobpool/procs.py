@@ -127,6 +127,30 @@ def read_process_table(
     return table
 
 
+def alive_ancestor_commands(
+    ancestors: tuple[AncestorProcess, ...] | list[AncestorProcess],
+    table: Mapping[int, ProcessRow] | None = None,
+) -> tuple[str, ...]:
+    """Names of the recorded ancestors that are still the same live process.
+
+    The recorded order is kept (nearest process first) and only the last
+    element of the command path is returned, so a report says
+    ``OpenMausBot`` instead of a long absolute path.
+    """
+    rows = table if table is not None else read_process_table()
+    names: list[str] = []
+    for ancestor in ancestors:
+        row = rows.get(ancestor.pid)
+        if row is None:
+            continue
+        if abs(row.start_time - ancestor.start_time) > START_TIME_TOLERANCE_SEC:
+            continue
+        name = os.path.basename(ancestor.command or "")
+        if name:
+            names.append(name)
+    return tuple(names)
+
+
 def capture_ancestors(
     table: Mapping[int, ProcessRow] | None = None,
     now: float | None = None,

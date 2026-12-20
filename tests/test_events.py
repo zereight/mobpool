@@ -229,6 +229,25 @@ class TestEventLog(unittest.TestCase):
             cfg = make_cfg(root)
             self.assertEqual(events_path(cfg), root / "config" / "events.jsonl")
 
+    def test_a_new_event_log_is_private(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(root)
+            self.assertTrue(append_event(cfg, "acquire", device_id="SIM-1"))
+            mode = events_path(cfg).stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+
+    def test_an_existing_event_log_keeps_its_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(root)
+            path = events_path(cfg)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("", encoding="utf-8")
+            os.chmod(path, 0o644)
+            self.assertTrue(append_event(cfg, "acquire", device_id="SIM-1"))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+
 
 class TestProcessAncestry(unittest.TestCase):
     def test_parse_elapsed_seconds_handles_ps_formats(self) -> None:

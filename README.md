@@ -259,14 +259,20 @@ A lease file only says "who owns this device right now"; when it expires the fil
 | `renew_miss` | A renew was attempted but no active lease existed |
 | `release` | A device was released (records whether `--force` was used) |
 | `expire` | An expired lease file was deleted; carries the full deleted lease and the observation time |
-| `stale_seen` | `mobpool stale` reported a device as a candidate |
+| `stale_seen` | `mobpool stale` judged a device; records the verdict (`candidate` or `keep`) with its reason |
 
 The `acquire` event stores the ancestor processes (pid, process start time, command) of the `mobpool` process, up to but not including `launchd`. A recorded pid only counts as alive when the pid *and* its start time match, so a reused pid is never mistaken for the original process.
+
+A newly created event log is private (`0600`), because it names workspaces and processes. An existing log keeps the permissions it already has.
 
 `mobpool stale` is a **read-only** report over the booted pool devices. It labels each device `candidate` or `keep`:
 
 - `candidate` — the lease expired more than `MOBPOOL_STALE_AFTER_MIN` minutes ago, the recorded ancestor processes are all gone, and nobody owns the device (no app, no external claim).
-- `keep` — with the reason: `no history`, `claim active`, `app running`, `owned by another session`, `no expiry record`, `lease not expired`, `no ancestor record`, or `ancestor alive`.
+- `keep` — with the reason: `no history`, `claim active`, `app running`, `owned by another session`, `released`, `no expiry record`, `lease not expired`, `no ancestor record`, or `ancestor alive`.
+
+Only the most recent lease of a device counts, the events from its last `acquire` on. A lease that was `release`d on purpose leaves no open lease to expire, so such a device stays `keep` (`released`) even when it was booted again outside mobpool afterwards.
+
+The `ancestor alive` reason names the processes that are still alive (`ancestor alive (2/5: OpenMausBot Helper, OpenMausBot)`); the same list is in the `ancestors_alive_commands` field of `--json` and of the `stale_seen` event.
 
 ```bash
 mobpool stale                    # human readable report
