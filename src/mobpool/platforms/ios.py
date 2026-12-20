@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 
 from mobpool.config import MobpoolConfig
+from mobpool.platforms.axe_session import AxeSessionPool
 from mobpool.platforms.base import DeviceInfo, find_tool
 
 
@@ -168,6 +169,30 @@ class IOSAdapter:
     def __init__(self, cfg: MobpoolConfig) -> None:
         self.cfg = cfg
         self._scale_by_device: dict[str, float] = {}
+        # Long-lived axe helpers for the GUI viewer; nothing starts until a
+        # viewer asks for a stream frame or sends a touch.
+        self._axe_pool = AxeSessionPool(lambda: find_axe())
+
+    def stream_frame(
+        self, device_id: str, after: int | None = None, timeout_sec: float = 1.0
+    ) -> tuple[bytes, str, int, float] | None:
+        """Newest frame of a live screen stream: (jpeg, mime, number, scale).
+
+        `scale` is the frame's size relative to a full screenshot. Waits up
+        to `timeout_sec` for a frame newer than `after`. None means there is
+        no usable stream and the caller should use `capture_screenshot`.
+        """
+        got = self._axe_pool.frame(device_id, after, timeout_sec)
+        if got is None:
+            return None
+        return got[0], "image/jpeg", got[1], got[2]
+
+    def close_sessions(self, device_id: str | None = None) -> None:
+        """Stop the viewer's helper processes for one device, or for good."""
+        if device_id is None:
+            self._axe_pool.close()
+        else:
+            self._axe_pool.close_device(device_id)
 
     def _simslim_cmd(self) -> str:
         return find_simslim() or "simslim"
@@ -372,6 +397,11 @@ class IOSAdapter:
             # A swipe runs for its whole duration before axe returns.
             timeout_sec = max(timeout_sec, int(event["duration_ms"]) / 1000.0 + 3.0)  # type: ignore[call-overload]
         for args, stdin_text in commands:
+            # Touches and keys reuse one `axe serve` process per simulator.
+            # Text stays one-shot: it must travel on stdin, which serve
+            # uses for its commands.
+            if stdin_text is None and self._axe_pool.send(device_id, args, timeout_sec):
+                continue
             proc = subprocess.run(
                 [axe, *args, "--udid", device_id],
                 input=stdin_text.encode("ascii") if stdin_text is not None else None,
@@ -438,6 +468,7 @@ class IOSAdapter:
         return device_id
 
     def release_device(self, device_id: str, keep_apps: bool = False) -> bool:
+        self.close_sessions(device_id)
         if not keep_apps:
             self._uninstall_user_apps(device_id)
             subprocess.run(

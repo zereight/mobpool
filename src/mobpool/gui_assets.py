@@ -1432,6 +1432,15 @@ APP_JS = r"""
 
   const SCREEN_POLL_MS = 1000;
   const SCREEN_RETRY_MS = 2500;
+  // A live stream is asked again at once; the server holds the request
+  // until a newer frame exists, so this is not a busy loop.
+  const SCREEN_LIVE_MS = 10;
+  // Without a stream, the frame is refreshed this soon after an input.
+  const SCREEN_AFTER_INPUT_MS = 150;
+  const SCREEN_INPUT_QUEUE_MAX = 8;
+  // A drag is replayed on the device after the mouse is released, so its
+  // length is capped to keep the wait short.
+  const SCREEN_SWIPE_MAX_MS = 800;
 
   const SCREEN_KEYS = ["back", "home", "recents", "delete", "enter"];
 
@@ -1489,7 +1498,9 @@ APP_JS = r"""
       canControl: false,
       keys: [],
       pointer: null,
-      sending: false,
+      frameSeq: null,
+      inputChain: Promise.resolve(),
+      inputPending: 0,
       adopting: false,
     };
     document.getElementById("screen-title").textContent = dev.name;
@@ -1588,7 +1599,9 @@ APP_JS = r"""
     session.loading = true;
     let retryMs = SCREEN_POLL_MS;
     try {
-      const resp = await fetch("/api/screen?device_id=" + encodeURIComponent(session.deviceId), {
+      let url = "/api/screen?device_id=" + encodeURIComponent(session.deviceId);
+      if (session.frameSeq !== null) url += "&after=" + session.frameSeq;
+      const resp = await fetch(url, {
         method: "GET",
         cache: "no-store",
         headers: { "X-Mobpool-Token": CSRF_TOKEN },
@@ -1597,12 +1610,17 @@ APP_JS = r"""
       if (!resp.ok) {
         const data = await resp.json().catch(() => ({}));
         if (uiState.screen !== session) return;
+        session.frameSeq = null;
         setScreenStatus(data.error || "Request failed (" + resp.status + ")", true);
         // Busy or a failed capture may recover; other refusals will not.
         retryMs = resp.status === 429 || resp.status === 502 ? SCREEN_RETRY_MS : 0;
       } else {
+        // Only live stream frames carry a number; screenshots keep the timer.
+        const seq = Number.parseInt(resp.headers.get("X-Mobpool-Frame-Seq") || "", 10);
         const blob = await resp.blob();
         if (uiState.screen !== session) return;
+        session.frameSeq = Number.isSafeInteger(seq) && seq >= 0 ? seq : null;
+        if (session.frameSeq !== null) retryMs = SCREEN_LIVE_MS;
         const previousUrl = session.objectUrl;
         session.objectUrl = URL.createObjectURL(blob);
         const img = document.getElementById("screen-image");
@@ -1615,6 +1633,7 @@ APP_JS = r"""
       }
     } catch (err) {
       if (uiState.screen !== session) return;
+      session.frameSeq = null;
       setScreenStatus("Cannot reach mobpool: " + err.message, true);
       retryMs = SCREEN_RETRY_MS;
     } finally {
@@ -1623,25 +1642,38 @@ APP_JS = r"""
     if (retryMs > 0) scheduleScreenFrame(session, retryMs);
   }
 
-  // Sends one input, then refreshes the frame soon after so the result shows.
-  async function sendScreenInput(payload) {
+  // Inputs go out one at a time in the order they were made. A click made
+  // while an earlier one is still on its way waits instead of being lost.
+  function sendScreenInput(payload) {
     const session = uiState.screen;
-    if (!session || !session.canControl || session.sending) return false;
-    session.sending = true;
+    if (!session || !session.canControl) return Promise.resolve(false);
+    if (session.inputPending >= SCREEN_INPUT_QUEUE_MAX) {
+      setScreenStatus("Too many inputs are waiting; slow down.", true);
+      return Promise.resolve(false);
+    }
+    session.inputPending += 1;
+    const result = session.inputChain.then(() => deliverScreenInput(session, payload));
+    session.inputChain = result.then(() => {
+      session.inputPending -= 1;
+    });
+    return result;
+  }
+
+  async function deliverScreenInput(session, payload) {
+    if (uiState.screen !== session || !session.canControl) return false;
     try {
       await apiPost("/api/input", Object.assign({ device_id: session.deviceId }, payload));
       if (uiState.screen !== session) return true;
       setScreenStatus("", false);
-      if (!document.hidden) {
+      // A live stream shows the result by itself.
+      if (session.frameSeq === null && !document.hidden) {
         if (session.timer) window.clearTimeout(session.timer);
-        session.timer = window.setTimeout(loadScreenFrame, 300);
+        session.timer = window.setTimeout(loadScreenFrame, SCREEN_AFTER_INPUT_MS);
       }
       return true;
     } catch (err) {
       if (uiState.screen === session) setScreenStatus(err.message, true);
       return false;
-    } finally {
-      session.sending = false;
     }
   }
 
@@ -1685,7 +1717,7 @@ APP_JS = r"""
         y: start.y,
         x2: end.x,
         y2: end.y,
-        duration_ms: Math.min(2000, Math.max(100, end.at - start.at)),
+        duration_ms: Math.min(SCREEN_SWIPE_MAX_MS, Math.max(100, end.at - start.at)),
       });
     }
   }

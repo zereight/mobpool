@@ -59,6 +59,9 @@ CSP_HEADER = (
 # request waits at most this long for the device's in-flight capture.
 SCREEN_FRAME_TTL_SEC = 0.4
 SCREEN_WAIT_TIMEOUT_SEC = 6.0
+# With a live stream, a request that names the frame it already has waits
+# up to this long for a newer one (long poll).
+SCREEN_STREAM_WAIT_SEC = 1.0
 # Collecting the device list can take seconds with many devices booted, so
 # frames reuse a dashboard snapshot up to this old (the page refreshes it
 # every 8s anyway). Lease ownership is still re-read for every frame.
@@ -110,13 +113,24 @@ class JobRecord:
 
 
 @dataclass
+class ScreenFrame:
+    """One frame for the viewer. `seq` is set only for live stream frames."""
+
+    body: bytes
+    content_type: str
+    seq: int | None = None
+
+
+@dataclass
 class _ScreenSlot:
     """Per-device capture gate: one capture subprocess at a time."""
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     frame: tuple[bytes, str] | None = None
     captured_at: float = 0.0
-    # Pixel size of the last frame the viewer saw; clicks are mapped onto it.
+    # Full-resolution pixel size of the screen in the last frame the viewer
+    # saw; clicks are mapped onto it. A scaled-down stream frame is recorded
+    # at its full size, so stream and screenshot frames share one space.
     size: tuple[int, int] | None = None
     input_lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -299,16 +313,73 @@ class MobpoolDashboardController:
             slot = self._screen_slots.setdefault(key, _ScreenSlot())
         return row, slot
 
+    def close(self) -> None:
+        """Stop helper processes the adapters keep for the screen viewer."""
+        for adapter in self.adapters.values():
+            self._close_sessions(adapter, None)
+
+    @staticmethod
+    def _close_sessions(adapter: PlatformAdapter | None, target_id: str | None) -> None:
+        close_fn = getattr(adapter, "close_sessions", None)
+        if callable(close_fn):
+            try:
+                close_fn(target_id)
+            except Exception:
+                pass
+
+    def _stream_frame(
+        self, row: dict[str, Any], slot: _ScreenSlot, after: int | None
+    ) -> ScreenFrame | None:
+        """A frame from the platform's live stream, when it has one."""
+        adapter = self.adapters.get(str(row.get("platform") or ""))
+        stream_fn = getattr(adapter, "stream_frame", None)
+        if not callable(stream_fn):
+            return None
+        target_id = str(row.get("target_id") or row.get("device_id") or "")
+        try:
+            got = stream_fn(target_id, after, SCREEN_STREAM_WAIT_SEC)
+        except Exception:
+            return None
+        if not isinstance(got, tuple) or len(got) != 4:
+            return None
+        body, content_type, seq, scale = got
+        if not isinstance(body, (bytes, bytearray)) or not body:
+            return None
+        size = image_size(bytes(body))
+        if size is None or not isinstance(scale, (int, float)) or not 0 < scale <= 1:
+            return None
+        # Set together with the frame it describes, so a later screenshot
+        # frame can never be read with a stream frame's scale.
+        slot.size = (round(size[0] / scale), round(size[1] / scale))
+        return ScreenFrame(bytes(body), str(content_type), int(seq))
+
     def capture_screen(self, device_id: str) -> tuple[bytes, str]:
+        frame = self.screen_frame(device_id)
+        return frame.body, frame.content_type
+
+    def screen_frame(self, device_id: str, after: int | None = None) -> ScreenFrame:
         """Return one screen frame of a running device this GUI may view.
 
         The device is looked up in a recent dashboard snapshot, so a polling
-        viewer never re-lists devices per frame. Captures are single-flight
-        per device: concurrent requests wait for and share one frame.
+        viewer never re-lists devices per frame. A platform with a live
+        stream answers from it, waiting briefly for a frame newer than
+        `after`. Otherwise captures are single-flight per device: concurrent
+        requests wait for and share one frame.
         """
         row, slot = self._screen_row(device_id)
-        # Checked on every request, before a shared frame can be returned.
-        ensure_screen_viewable(row)
+        # Checked on every request, before any frame can be returned.
+        try:
+            ensure_screen_viewable(row)
+        except ScreenCaptureError:
+            self._close_sessions(
+                self.adapters.get(str(row.get("platform") or "")),
+                str(row.get("target_id") or row.get("device_id") or ""),
+            )
+            raise
+        # The stream has its own wait; the capture lock is not held for it.
+        live = self._stream_frame(row, slot, after)
+        if live is not None:
+            return live
         if not slot.lock.acquire(timeout=SCREEN_WAIT_TIMEOUT_SEC):
             raise ScreenCaptureError(
                 "busy", "A screen capture for this device is still running."
@@ -318,13 +389,13 @@ class MobpoolDashboardController:
                 slot.frame is not None
                 and (time.monotonic() - slot.captured_at) < SCREEN_FRAME_TTL_SEC
             ):
-                return slot.frame
+                return ScreenFrame(*slot.frame)
             slot.frame = None
             frame = capture_device_screen(self.adapters, row)
             slot.frame = frame
             slot.captured_at = time.monotonic()
             slot.size = image_size(frame[0])
-            return frame
+            return ScreenFrame(*frame)
         finally:
             slot.lock.release()
 
@@ -737,8 +808,11 @@ class _MobpoolRequestHandler(BaseHTTPRequestHandler):
         content_type: str,
         *,
         include_csp: bool = False,
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         self.send_response(status)
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -926,9 +1000,12 @@ class _MobpoolRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/screen":
             if not self._verify_read_token():
                 return
-            device_id = parse_qs(parsed.query).get("device_id", [""])[0]
+            query = parse_qs(parsed.query)
+            device_id = query.get("device_id", [""])[0]
+            after_raw = query.get("after", [""])[0]
+            after = int(after_raw) if after_raw.isascii() and after_raw.isdigit() else None
             try:
-                body, content_type = self.server.controller.capture_screen(device_id)
+                frame = self.server.controller.screen_frame(device_id, after)
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -944,7 +1021,18 @@ class _MobpoolRequestHandler(BaseHTTPRequestHandler):
                     {"error": f"Failed to capture screen: {exc}"},
                 )
                 return
-            self._send_bytes(HTTPStatus.OK, body, content_type)
+            # The number tells the page this is a live stream: it asks
+            # again at once for a newer frame instead of polling on a timer.
+            self._send_bytes(
+                HTTPStatus.OK,
+                frame.body,
+                frame.content_type,
+                extra_headers=(
+                    {"X-Mobpool-Frame-Seq": str(frame.seq)}
+                    if frame.seq is not None
+                    else None
+                ),
+            )
             return
 
         if path.startswith("/api/jobs/"):
@@ -1172,5 +1260,8 @@ def serve_gui(
                 signal.signal(signal.SIGTERM, previous_sigterm)
             except (OSError, ValueError):
                 pass
+        # Helper processes go first; this also wakes requests that are
+        # waiting for a stream frame.
+        server.controller.close()
         server.server_close()
     return 0
