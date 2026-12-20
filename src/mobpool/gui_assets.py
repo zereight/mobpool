@@ -1424,6 +1424,8 @@ APP_JS = r"""
   const SCREEN_POLL_MS = 1000;
   const SCREEN_RETRY_MS = 2500;
 
+  const SCREEN_KEYS = ["back", "home", "recents", "delete", "enter"];
+
   function setScreenStatus(message, isError) {
     const status = document.getElementById("screen-status");
     status.textContent = message || "";
@@ -1433,15 +1435,17 @@ APP_JS = r"""
   function openScreenViewer(dev) {
     closeScreenViewer();
     uiState.openMenuId = null;
-    // Control needs a device this GUI reserved; touch forwarding exists for Android only.
+    // Control needs a device this GUI reserved and a platform that can forward input.
     const reserved = Boolean(dev.owner && dev.owner.is_self && dev.owner.source === "mobpool");
-    const canControl = reserved && dev.platform === "android";
+    const canControl = reserved && Boolean(dev.can_input);
+    const keys = Array.isArray(dev.input_keys) ? dev.input_keys : [];
     uiState.screen = {
       deviceId: dev.device_id,
       timer: null,
       objectUrl: null,
       loading: false,
       canControl: canControl,
+      keys: keys,
       pointer: null,
       sending: false,
     };
@@ -1450,11 +1454,18 @@ APP_JS = r"""
     img.classList.add("hidden");
     img.classList.toggle("is-interactive", canControl);
     document.getElementById("screen-controls").classList.toggle("hidden", !canControl);
-    document.getElementById("screen-text").value = "";
+    for (const key of SCREEN_KEYS) {
+      document.getElementById("screen-key-" + key).classList.toggle("hidden", !keys.includes(key));
+    }
+    const textInput = document.getElementById("screen-text");
+    textInput.value = "";
+    textInput.placeholder = dev.platform === "ios"
+      ? "Type text (ASCII only, English keyboard), then Send"
+      : "Type text (ASCII only), then Send";
     let hint = "Click or drag on the screen to control it";
     if (!canControl) {
-      hint = dev.platform === "ios"
-        ? "View only · iOS control is not available yet"
+      hint = reserved
+        ? "View only · " + (dev.input_note || "control is not available")
         : "View only · start the device from mobpool to control it";
     }
     document.getElementById("screen-hint").textContent = hint;
@@ -2559,8 +2570,10 @@ APP_JS = r"""
     screenImage.addEventListener("pointercancel", () => {
       if (uiState.screen) uiState.screen.pointer = null;
     });
-    for (const key of ["back", "home", "recents", "delete", "enter"]) {
+    for (const key of SCREEN_KEYS) {
       document.getElementById("screen-key-" + key).addEventListener("click", () => {
+        const session = uiState.screen;
+        if (!session || !session.keys.includes(key)) return;
         sendScreenInput({ type: "key", key: key });
       });
     }

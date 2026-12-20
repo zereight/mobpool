@@ -37,7 +37,7 @@ from mobpool.service import (
     ensure_screen_viewable,
     init_pools,
     normalize_input_event,
-    png_size,
+    image_size,
     release_device,
     renew_device,
     resolve_device_owner,
@@ -321,7 +321,7 @@ class MobpoolDashboardController:
             frame = capture_device_screen(self.adapters, row)
             slot.frame = frame
             slot.captured_at = time.monotonic()
-            slot.size = png_size(frame[0])
+            slot.size = image_size(frame[0])
             return frame
         finally:
             slot.lock.release()

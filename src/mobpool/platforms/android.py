@@ -350,6 +350,9 @@ class AndroidAdapter:
         """
         if not self.adb:
             raise RuntimeError("Android SDK adb not found")
+        if event.get("type") == "swipe":
+            # A swipe runs for its whole duration before adb returns.
+            timeout_sec = max(timeout_sec, int(event["duration_ms"]) / 1000.0 + 3.0)  # type: ignore[call-overload]
         for command in build_input_commands(event):
             proc = subprocess.run(
                 [self.adb, "-s", device_id, "shell", command],

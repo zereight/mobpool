@@ -20,6 +20,9 @@ from mobpool.service import (
     collect_dashboard_state,
     init_pools,
     normalize_input_event,
+    jpeg_size,
+    image_size,
+    adapter_input_capability,
     png_size,
     release_device,
     renew_device,
@@ -720,6 +723,63 @@ class TestDeviceInput(unittest.TestCase):
             self._code({"android": self._Controllable(RuntimeError("offline"))}, self._row()),
             "failed",
         )
+
+    def test_adapter_errors_keep_their_own_status_code(self) -> None:
+        class _NoAxe(self._Controllable):  # type: ignore[name-defined,misc]
+            input_keys = frozenset({"home", "enter", "delete"})
+
+            def input_capability(self) -> tuple[bool, str]:
+                return False, "install AXe"
+
+        class _IOSLike(self._Controllable):  # type: ignore[name-defined,misc]
+            input_keys = frozenset({"home", "enter", "delete"})
+
+        # Missing tool is "unsupported" (501), not a generic failure (502).
+        missing = _NoAxe()
+        with self.assertRaises(DeviceInputError) as ctx:
+            send_device_input({"android": missing}, self._row(), {"type": "key", "key": "home"})  # type: ignore[dict-item]
+        self.assertEqual(ctx.exception.code, "unsupported")
+        self.assertIn("install AXe", str(ctx.exception))
+        self.assertEqual(adapter_input_capability(missing), (False, "install AXe", []))  # type: ignore[arg-type]
+
+        # A key the platform lacks is "invalid" (400) and never reaches the adapter.
+        ios_like = _IOSLike()
+        for key in ("back", "recents"):
+            with self.assertRaises(DeviceInputError) as ctx:
+                send_device_input({"android": ios_like}, self._row(), {"type": "key", "key": key})  # type: ignore[dict-item]
+            self.assertEqual(ctx.exception.code, "invalid")
+        self.assertEqual(ios_like.calls, [])
+        send_device_input({"android": ios_like}, self._row(), {"type": "key", "key": "delete"})  # type: ignore[dict-item]
+        self.assertEqual(len(ios_like.calls), 1)
+        self.assertEqual(
+            adapter_input_capability(ios_like),  # type: ignore[arg-type]
+            (True, "ok", ["delete", "enter", "home"]),
+        )
+        self.assertEqual(adapter_input_capability(None)[0], False)
+
+    def test_jpeg_size_skips_embedded_thumbnails(self) -> None:
+        def seg(marker: int, payload: bytes) -> bytes:
+            return bytes([0xFF, marker]) + (len(payload) + 2).to_bytes(2, "big") + payload
+
+        def sof(marker: int, width: int, height: int) -> bytes:
+            return seg(marker, b"\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big") + b"\x03")
+
+        # EXIF payload carrying a whole thumbnail JPEG with its own SOF0.
+        thumb = b"\xff\xd8" + sof(0xC0, 160, 120) + b"\xff\xd9"
+        soi = b"\xff\xd8"
+        baseline = soi + seg(0xE0, b"JFIF\x00") + seg(0xE1, b"Exif\x00\x00" + thumb) + sof(0xC0, 1206, 2622)
+        self.assertEqual(jpeg_size(baseline), (1206, 2622))
+        progressive = soi + seg(0xC4, b"\x00" * 20) + sof(0xC2, 2622, 1206) + b"tail"
+        self.assertEqual(jpeg_size(progressive), (2622, 1206))
+        self.assertEqual(image_size(baseline), (1206, 2622))
+
+        self.assertIsNone(jpeg_size(b""))
+        self.assertIsNone(jpeg_size(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20))
+        self.assertIsNone(jpeg_size(soi + seg(0xE0, b"JFIF\x00")))  # no frame header
+        self.assertIsNone(jpeg_size(soi + b"\xff\xc0\x00\x11\x08"))  # truncated
+        self.assertIsNone(jpeg_size(soi + b"\xff\xe1\xff\xff" + sof(0xC0, 10, 10)))  # length overruns
+        self.assertIsNone(jpeg_size(soi + b"garbage-without-markers"))
+        self.assertIsNone(jpeg_size(soi + sof(0xC0, 0, 10)))
 
 
 if __name__ == "__main__":
