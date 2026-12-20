@@ -144,6 +144,7 @@ def render_index_html(csrf_token: str, default_owner: str) -> str:
       </div>
       <div class="screen-footer">
         <span id="screen-hint" class="screen-hint"></span>
+        <button id="screen-adopt" class="btn btn-sm btn-primary hidden" type="button" title="Reserve this device so you can control it">Control</button>
         <button id="screen-refresh" class="btn btn-sm btn-quiet" type="button">Refresh now</button>
       </div>
     </div>
@@ -1128,13 +1129,20 @@ select:focus-visible {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: #000000;
+  /* Also when view-only: dragging must not select or drag the picture. */
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 
 .screen-image.is-interactive {
   cursor: pointer;
   touch-action: none;
-  user-select: none;
-  -webkit-user-select: none;
+}
+
+/* The confirm dialog can open from inside the screen viewer. */
+#modal-backdrop {
+  z-index: 90;
 }
 
 .screen-controls {
@@ -1339,6 +1347,7 @@ APP_JS = r"""
     if (!resp.ok) {
       const err = new Error(data.error || data.message || "Request failed (" + resp.status + ")");
       err.status = resp.status;
+      err.data = data.data || null;
       throw err;
     }
     return data;
@@ -1432,46 +1441,122 @@ APP_JS = r"""
     status.className = isError ? "screen-status is-error" : "screen-status";
   }
 
-  function openScreenViewer(dev) {
-    closeScreenViewer();
-    uiState.openMenuId = null;
-    // Control needs a device this GUI reserved and a platform that can forward input.
+  // Control needs a device this GUI reserved and a platform that can forward input.
+  function applyScreenControl(session, dev) {
     const reserved = Boolean(dev.owner && dev.owner.is_self && dev.owner.source === "mobpool");
-    const canControl = reserved && Boolean(dev.can_input);
+    const canInput = Boolean(dev.can_input);
+    const canControl = reserved && canInput;
     const keys = Array.isArray(dev.input_keys) ? dev.input_keys : [];
-    uiState.screen = {
-      deviceId: dev.device_id,
-      timer: null,
-      objectUrl: null,
-      loading: false,
-      canControl: canControl,
-      keys: keys,
-      pointer: null,
-      sending: false,
-    };
-    document.getElementById("screen-title").textContent = dev.name;
-    const img = document.getElementById("screen-image");
-    img.classList.add("hidden");
-    img.classList.toggle("is-interactive", canControl);
+    // A running device nobody reserved can be reserved from here.
+    const canAdopt = !dev.owner && canInput;
+    session.canControl = canControl;
+    session.keys = keys;
+    session.name = dev.name;
+    if (!canControl) session.pointer = null;
+    document.getElementById("screen-image").classList.toggle("is-interactive", canControl);
     document.getElementById("screen-controls").classList.toggle("hidden", !canControl);
+    document.getElementById("screen-adopt").classList.toggle("hidden", !canAdopt);
     for (const key of SCREEN_KEYS) {
       document.getElementById("screen-key-" + key).classList.toggle("hidden", !keys.includes(key));
     }
-    const textInput = document.getElementById("screen-text");
-    textInput.value = "";
-    textInput.placeholder = dev.platform === "ios"
+    document.getElementById("screen-text").placeholder = dev.platform === "ios"
       ? "Type text (ASCII only, English keyboard), then Send"
       : "Type text (ASCII only), then Send";
     let hint = "Click or drag on the screen to control it";
     if (!canControl) {
-      hint = reserved
-        ? "View only · " + (dev.input_note || "control is not available")
-        : "View only · start the device from mobpool to control it";
+      if (reserved) {
+        hint = "View only · " + (dev.input_note || "control is not available");
+      } else if (canAdopt) {
+        hint = "View only · not reserved — press Control to reserve it";
+      } else if (!dev.owner) {
+        hint = "View only · " + (dev.input_note || "control is not available");
+      } else {
+        hint = "View only · reserved by another session";
+      }
     }
     document.getElementById("screen-hint").textContent = hint;
+  }
+
+  function openScreenViewer(dev) {
+    closeScreenViewer();
+    uiState.openMenuId = null;
+    uiState.screen = {
+      deviceId: dev.device_id,
+      name: dev.name,
+      timer: null,
+      objectUrl: null,
+      loading: false,
+      canControl: false,
+      keys: [],
+      pointer: null,
+      sending: false,
+      adopting: false,
+    };
+    document.getElementById("screen-title").textContent = dev.name;
+    document.getElementById("screen-image").classList.add("hidden");
+    document.getElementById("screen-text").value = "";
+    applyScreenControl(uiState.screen, dev);
     setScreenStatus("Loading screen...", false);
     document.getElementById("screen-backdrop").classList.remove("hidden");
     loadScreenFrame();
+  }
+
+  // Keeps an open viewer in step with the latest state: a reservation that
+  // was just taken (or ran out) changes what the viewer may do.
+  function syncScreenViewer() {
+    const session = uiState.screen;
+    if (!session || !uiState.state) return;
+    const devices = Array.isArray(uiState.state.devices) ? uiState.state.devices : [];
+    const dev = devices.find((d) => d.device_id === session.deviceId);
+    if (dev && dev.state === "Booted") applyScreenControl(session, dev);
+  }
+
+  async function adoptScreenDevice(session, force) {
+    if (uiState.screen !== session || session.adopting) return;
+    session.adopting = true;
+    try {
+      await apiPost("/api/adopt", { device_id: session.deviceId, force: Boolean(force) });
+      await fetchState(true);
+      if (uiState.screen === session) setScreenStatus("", false);
+    } catch (err) {
+      const previous = err.data && err.data.requires_force ? err.data.previous : null;
+      if (previous && !force && uiState.screen === session) {
+        const names = Array.isArray(previous.commands) && previous.commands.length
+          ? previous.commands.join(", ")
+          : "unknown process";
+        openModal({
+          title: "Take over a device that may be in use?",
+          body:
+            "The reservation of " + session.name + " by " + (previous.owner || "another session") +
+            " ran out, but that session still looks alive (" + names + ").\n" +
+            "Controlling it now may interrupt their work.",
+          confirmLabel: "Control anyway",
+          danger: true,
+          onConfirm: () => adoptScreenDevice(session, true),
+        });
+      } else {
+        if (uiState.screen === session) setScreenStatus(err.message, true);
+        showToast(err.message, true);
+        await fetchState(true);
+      }
+    } finally {
+      session.adopting = false;
+    }
+  }
+
+  function confirmAdoptScreenDevice() {
+    const session = uiState.screen;
+    if (!session || session.adopting) return;
+    const mins = Math.round(getDefaultTtlSec() / 60);
+    openModal({
+      title: "Reserve this device to control it?",
+      body:
+        session.name + " is running without a reservation. If another session started it " +
+        "outside mobpool, your clicks will interrupt it.\n" +
+        "Reserving makes it yours for " + mins + "m: you can control it, and Stop & clean will remove its apps.",
+      confirmLabel: "Reserve & control",
+      onConfirm: () => adoptScreenDevice(session, false),
+    });
   }
 
   function closeScreenViewer() {
@@ -1693,6 +1778,7 @@ APP_JS = r"""
       }
       uiState.state = data;
       renderAll();
+      syncScreenViewer();
       if (activeJobs().length > 0) {
         scheduleJobPoll();
       }
@@ -2135,7 +2221,7 @@ APP_JS = r"""
             type: "button",
             class: "btn btn-sm btn-quiet",
             text: "View screen",
-            title: "Show this device's screen here (view only)",
+            title: "Show this device's screen here",
             onClick: () => openScreenViewer(dev),
           })
         );
@@ -2586,6 +2672,7 @@ APP_JS = r"""
     });
     document.getElementById("screen-close").addEventListener("click", closeScreenViewer);
     document.getElementById("screen-refresh").addEventListener("click", loadScreenFrame);
+    document.getElementById("screen-adopt").addEventListener("click", confirmAdoptScreenDevice);
     document.getElementById("screen-backdrop").addEventListener("click", (ev) => {
       if (ev.target.id === "screen-backdrop") closeScreenViewer();
     });
@@ -2599,7 +2686,11 @@ APP_JS = r"""
 
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
-        closeModal();
+        // A confirm dialog on top of the screen viewer closes first.
+        if (!document.getElementById("modal-backdrop").classList.contains("hidden")) {
+          closeModal();
+          return;
+        }
         closeScreenViewer();
         if (uiState.openMenuId !== null) {
           uiState.openMenuId = null;
