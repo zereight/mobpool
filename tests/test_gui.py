@@ -80,6 +80,14 @@ FAKE_PNG_1080X2400 = (
     + b"fake-pixels"
 )
 
+FAKE_JPEG_1206X2622 = (
+    b"\xff\xd8\xff\xe0\x00\x07JFIF\x00"
+    + b"\xff\xc0\x00\x11\x08"
+    + (2622).to_bytes(2, "big")
+    + (1206).to_bytes(2, "big")
+    + b"\x03fake-components"
+)
+
 
 class InputAdapter(ScreenAdapter):
     """ScreenAdapter that serves PNG frames and records forwarded input."""
@@ -856,6 +864,83 @@ class TestGUI(unittest.TestCase):
         self.assertIn('apiPost("/api/input"', APP_JS)
         # Controls are offered only for devices this GUI reserved.
         self.assertIn('dev.owner.is_self && dev.owner.source === "mobpool"', APP_JS)
+        # Which platform can be controlled, and with which keys, comes from the server.
+        self.assertIn("Boolean(dev.can_input)", APP_JS)
+        self.assertIn("dev.input_keys", APP_JS)
+        self.assertNotIn('dev.platform === "android"', APP_JS)
+
+    def test_input_endpoint_controls_own_ios_simulator_from_jpeg_frames(self) -> None:
+        class IOSInputAdapter(InputAdapter):
+            input_keys = frozenset({"home", "enter", "delete"})
+            axe_installed = True
+
+            def input_capability(self) -> tuple[bool, str]:
+                return (True, "axe") if self.axe_installed else (False, "install AXe")
+
+            def capture_screenshot(self, device_id: str) -> tuple[bytes, str]:
+                self.capture_calls.append(device_id)
+                return FAKE_JPEG_1206X2622, "image/jpeg"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ios = IOSInputAdapter(
+                "ios",
+                [DeviceInfo("ios", "SIM-MINE", "iPhone 17", "Booted", "27.2", runtime_id="SIM-MINE")],
+            )
+            android = InputAdapter("android", [])
+            cfg = make_cfg(Path(tmp), owner_label="gui-test")
+            write_claim(cfg, "SIM-MINE", "ios", owner="gui-test", ttl_sec=600)
+            _, server = self._screen_server(tmp, ios, android)
+            try:
+                port = server.actual_port
+                token = server.controller.csrf_token
+                headers = {
+                    "Origin": f"http://127.0.0.1:{port}",
+                    "Content-Type": "application/json",
+                    "X-Mobpool-Token": token,
+                }
+
+                def post(payload: dict[str, object]) -> tuple[int, dict[str, object]]:
+                    status, _, raw = _request(
+                        port, "POST", "/api/input", headers=headers,
+                        body=json.dumps({"device_id": "SIM-MINE", **payload}).encode("utf-8"),
+                    )
+                    return status, json.loads(raw.decode("utf-8"))
+
+                state = server.controller.get_state()
+                row = next(d for d in state["devices"] if d["device_id"] == "SIM-MINE")
+                self.assertTrue(row["can_input"])
+                self.assertEqual(row["input_keys"], ["delete", "enter", "home"])
+
+                status, _, _ = _request(
+                    port, "GET", "/api/screen?device_id=SIM-MINE",
+                    headers={"X-Mobpool-Token": token},
+                )
+                self.assertEqual(status, 200)
+                # The JPEG frame's own size is what the click maps onto.
+                self.assertEqual(post({"type": "tap", "x": 0.5, "y": 0.5}), (200, {"ok": True}))
+                self.assertEqual(post({"type": "key", "key": "home"})[0], 200)
+                self.assertEqual(
+                    ios.inputs,
+                    [
+                        ("SIM-MINE", {"type": "tap", "x": 603, "y": 1311}),
+                        ("SIM-MINE", {"type": "key", "key": "home"}),
+                    ],
+                )
+                # iOS has no Back or Recents: refused before reaching the device.
+                for key in ("back", "recents"):
+                    status, body = post({"type": "key", "key": key})
+                    self.assertEqual((status, body["code"]), (400, "invalid"))
+                self.assertEqual(len(ios.inputs), 2)
+
+                # AXe removed: the next input is refused as unsupported, not as a failure.
+                ios.axe_installed = False
+                status, body = post({"type": "key", "key": "home"})
+                self.assertEqual((status, body["code"]), (501, "unsupported"))
+                self.assertIn("install AXe", str(body["error"]))
+                self.assertEqual(len(ios.inputs), 2)
+            finally:
+                server.shutdown()
+                server.server_close()
 
     def test_input_endpoint_forwards_to_own_android_device_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

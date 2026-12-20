@@ -201,6 +201,66 @@ def png_size(data: bytes) -> tuple[int, int] | None:
     return width, height
 
 
+def jpeg_size(data: bytes) -> tuple[int, int] | None:
+    """Width and height from a JPEG's frame header, or None if not a JPEG.
+
+    Walks the marker segments by their declared length, so a thumbnail
+    embedded in EXIF/APPn data is never mistaken for the image itself.
+    """
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return None
+    pos = 2
+    end = len(data)
+    while pos + 4 <= end:
+        if data[pos] != 0xFF:
+            return None
+        marker = data[pos + 1]
+        if marker == 0xFF:  # fill byte
+            pos += 1
+            continue
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:  # no payload
+            pos += 2
+            continue
+        if marker in (0xD9, 0xDA):  # end of image / start of scan: no frame header
+            return None
+        length = struct.unpack(">H", data[pos + 2 : pos + 4])[0]
+        if length < 2:
+            return None
+        # SOF0..SOF15, except DHT (C4), JPG (C8) and DAC (CC).
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if length < 7 or pos + 9 > end:
+                return None
+            height, width = struct.unpack(">HH", data[pos + 5 : pos + 9])
+            if width <= 0 or height <= 0:
+                return None
+            return width, height
+        pos += 2 + length
+    return None
+
+
+def image_size(data: bytes) -> tuple[int, int] | None:
+    """Pixel size of a PNG or JPEG screen frame."""
+    return png_size(data) or jpeg_size(data)
+
+
+def adapter_input_capability(
+    adapter: PlatformAdapter | None,
+) -> tuple[bool, str, list[str]]:
+    """Whether the viewer can control this platform, why not, and which keys."""
+    if not callable(getattr(adapter, "send_input", None)):
+        return False, "Controlling this platform from mobpool is not supported yet.", []
+    ok, note = True, "ok"
+    cap_fn = getattr(adapter, "input_capability", None)
+    if callable(cap_fn):
+        try:
+            result = cap_fn()
+            ok, note = bool(result[0]), str(result[1])
+        except Exception as exc:
+            ok, note = False, str(exc)
+    keys = getattr(adapter, "input_keys", INPUT_KEYS)
+    return ok, note, (sorted(str(k) for k in keys if k in INPUT_KEYS) if ok else [])
+
+
 def _fraction(payload: dict[str, Any], name: str) -> float:
     value = payload.get(name)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -278,12 +338,10 @@ def ensure_device_controllable(
         label = str(owner.get("label") or "another session")
         raise DeviceInputError("not_owner", f"{name} is in use by {label}.")
     adapter = adapters.get(str(row.get("platform") or ""))
-    input_fn = getattr(adapter, "send_input", None)
-    if not callable(input_fn):
-        raise DeviceInputError(
-            "unsupported", "Controlling this platform from mobpool is not supported yet."
-        )
-    return input_fn
+    can_input, note, _keys = adapter_input_capability(adapter)
+    if not can_input:
+        raise DeviceInputError("unsupported", f"Cannot control {name}: {note}")
+    return getattr(adapter, "send_input")
 
 
 def send_device_input(
@@ -295,6 +353,13 @@ def send_device_input(
     input_fn = ensure_device_controllable(adapters, row)
     name = str(row.get("name") or row.get("device_id") or "device")
     target_id = str(row.get("target_id") or row.get("device_id") or "")
+    if event.get("type") == "key":
+        adapter = adapters.get(str(row.get("platform") or ""))
+        keys = adapter_input_capability(adapter)[2]
+        if event.get("key") not in keys:
+            raise DeviceInputError(
+                "invalid", f"{name} has no {event.get('key')} key."
+            )
     try:
         input_fn(target_id, event)
     except subprocess.TimeoutExpired as exc:
@@ -407,6 +472,7 @@ def collect_dashboard_state(
         adapter = adapters[plat]
         ok, reason = adapter.is_available()
         can_slim, slim_note = adapter_slim_capability(adapter)
+        can_input, input_note, input_keys = adapter_input_capability(adapter)
         pool_list = pools.get(plat, [])
         pool_set = set(pool_list)
         if not ok:
@@ -420,6 +486,9 @@ def collect_dashboard_state(
                     "pool_count": len(pool_list),
                     "can_slim": False,
                     "slim_note": reason,
+                    "can_input": False,
+                    "input_note": reason,
+                    "input_keys": [],
                 },
                 [],
             )
@@ -475,6 +544,9 @@ def collect_dashboard_state(
                     "shutdown_hint": adapter.shutdown_hint(dev),
                     "can_slim": can_slim,
                     "slim_note": slim_note,
+                    "can_input": can_input,
+                    "input_note": input_note,
+                    "input_keys": input_keys,
                 }
             )
 
@@ -487,6 +559,9 @@ def collect_dashboard_state(
             "pool_count": len(pool_list),
             "can_slim": can_slim,
             "slim_note": slim_note,
+            "can_input": can_input,
+            "input_note": input_note,
+            "input_keys": input_keys,
         }
         return meta, rows
 

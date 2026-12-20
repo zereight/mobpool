@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -16,6 +17,92 @@ from mobpool.platforms.base import DeviceInfo, find_tool
 def find_simslim() -> str | None:
     """Locate simslim on PATH or in standard Homebrew dirs (Finder PATH)."""
     return find_tool("simslim")
+
+
+def find_axe() -> str | None:
+    """Locate the optional AXe CLI used to forward input to simulators."""
+    return find_tool("axe")
+
+
+# Keys the viewer can press on a simulator. iOS has no Back or Recents.
+IOS_INPUT_KEYS = frozenset({"home", "enter", "delete"})
+# USB HID usage ids taken by `axe key`.
+_AXE_HID_KEYCODES: dict[str, int] = {"enter": 40, "delete": 42}
+
+
+def parse_screen_scale(capabilities: object) -> float | None:
+    """Pixels per point from a device type's capabilities.plist content."""
+    if not isinstance(capabilities, dict):
+        return None
+    caps = capabilities.get("capabilities")
+    if not isinstance(caps, dict):
+        return None
+    candidates: list[object] = []
+    dims = caps.get("ScreenDimensionsCapability")
+    if isinstance(dims, dict):
+        candidates.append(dims.get("main-screen-scale"))
+    displays = caps.get("displays")
+    if isinstance(displays, list) and displays and isinstance(displays[0], dict):
+        candidates.append(displays[0].get("scale"))
+    for value in candidates:
+        if isinstance(value, bool):
+            continue
+        try:
+            scale = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if 1.0 <= scale <= 4.0:
+            return scale
+    return None
+
+
+def build_axe_commands(
+    event: dict[str, object], scale: float
+) -> list[tuple[list[str], str | None]]:
+    """Translate one validated input event into `axe` argument lists.
+
+    Event positions are screenshot pixels; AXe takes points, so they are
+    divided by `scale`. Text travels on stdin, never as an argument, so
+    text starting with "-" cannot be read as an option.
+    """
+    if scale <= 0:
+        raise ValueError("scale must be positive")
+
+    def _pt(name: str) -> str:
+        return f"{int(event[name]) / scale:.1f}"  # type: ignore[call-overload]
+
+    kind = event.get("type")
+    if kind == "tap":
+        return [(["tap", "-x", _pt("x"), "-y", _pt("y")], None)]
+    if kind == "swipe":
+        seconds = int(event["duration_ms"]) / 1000.0  # type: ignore[call-overload]
+        return [
+            (
+                [
+                    "swipe",
+                    "--start-x", _pt("x"),
+                    "--start-y", _pt("y"),
+                    "--end-x", _pt("x2"),
+                    "--end-y", _pt("y2"),
+                    "--duration", f"{seconds:.2f}",
+                ],
+                None,
+            )
+        ]
+    if kind == "key":
+        key = str(event.get("key"))
+        if key == "home":
+            return [(["button", "home"], None)]
+        keycode = _AXE_HID_KEYCODES.get(key)
+        if keycode is None:
+            raise ValueError(f"Unsupported key: {event.get('key')}")
+        return [(["key", str(keycode)], None)]
+    if kind == "text":
+        text = str(event.get("text") or "")
+        if not text or any(not (" " <= ch <= "~") for ch in text):
+            raise ValueError("Only printable ASCII text can be typed.")
+        return [(["type", "--stdin"], text)]
+    raise ValueError(f"Unsupported input type: {kind}")
 
 
 _IOS_RUNTIME_RE = re.compile(
@@ -76,8 +163,11 @@ def select_ios_pool_candidates(
 class IOSAdapter:
     platform = "ios"
 
+    input_keys = IOS_INPUT_KEYS
+
     def __init__(self, cfg: MobpoolConfig) -> None:
         self.cfg = cfg
+        self._scale_by_device: dict[str, float] = {}
 
     def _simslim_cmd(self) -> str:
         return find_simslim() or "simslim"
@@ -223,6 +313,75 @@ class IOSAdapter:
             detail = proc.stderr.decode("utf-8", "replace").strip()
             raise RuntimeError(detail or f"simctl screenshot failed for {device_id}")
         return data, "image/jpeg"
+
+    def input_capability(self) -> tuple[bool, str]:
+        """Only checks that AXe exists; a broken install surfaces on first use."""
+        if find_axe():
+            return True, "axe"
+        return False, "install AXe to control iOS simulators (brew install cameroncooke/axe/axe)"
+
+    def _screen_scale(self, device_id: str) -> float:
+        """Pixels per point of a simulator, read once from its device type."""
+        cached = self._scale_by_device.get(device_id)
+        if cached is not None:
+            return cached
+        type_id = ""
+        for devs in self._simctl_json().get("devices", {}).values():  # type: ignore[union-attr]
+            for dev in devs:
+                if dev.get("udid") == device_id:
+                    type_id = str(dev.get("deviceTypeIdentifier") or "")
+        scale: float | None = None
+        if type_id:
+            try:
+                proc = subprocess.run(
+                    ["xcrun", "simctl", "list", "devicetypes", "--json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                )
+                for entry in json.loads(proc.stdout or "{}").get("devicetypes", []):
+                    if entry.get("identifier") != type_id:
+                        continue
+                    plist_path = (
+                        Path(str(entry.get("bundlePath") or ""))
+                        / "Contents"
+                        / "Resources"
+                        / "capabilities.plist"
+                    )
+                    scale = parse_screen_scale(plistlib.loads(plist_path.read_bytes()))
+            except Exception:
+                scale = None
+        if scale is None:
+            raise RuntimeError(f"cannot determine the screen scale of {device_id}")
+        self._scale_by_device[device_id] = scale
+        return scale
+
+    def send_input(
+        self, device_id: str, event: dict[str, object], timeout_sec: float = 5.0
+    ) -> None:
+        """Forward one validated input event to a booted simulator via AXe.
+
+        Coordinates arrive as screenshot pixels in the current orientation
+        and are converted to the points AXe expects.
+        """
+        axe = find_axe()
+        if not axe:
+            raise RuntimeError("AXe is not installed")
+        commands = build_axe_commands(event, self._screen_scale(device_id))
+        if event.get("type") == "swipe":
+            # A swipe runs for its whole duration before axe returns.
+            timeout_sec = max(timeout_sec, int(event["duration_ms"]) / 1000.0 + 3.0)  # type: ignore[call-overload]
+        for args, stdin_text in commands:
+            proc = subprocess.run(
+                [axe, *args, "--udid", device_id],
+                input=stdin_text.encode("ascii") if stdin_text is not None else None,
+                stdin=subprocess.DEVNULL if stdin_text is None else None,
+                capture_output=True,
+                timeout=timeout_sec,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+                raise RuntimeError(detail or f"axe input failed for {device_id}")
 
     def prepare_pool_device(self, device_id: str) -> None:
         subprocess.run(
