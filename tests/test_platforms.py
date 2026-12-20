@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from mobpool.platforms.android import (
     AndroidAdapter,
+    build_input_commands,
     parse_adb_emulators,
     parse_avd_name_output,
     parse_qemu_metrics,
@@ -206,6 +207,74 @@ class TestPlatformHelpers(unittest.TestCase):
             adapter.adb = None
             with self.assertRaisesRegex(RuntimeError, "adb not found"):
                 adapter.capture_screenshot("emulator-5554")
+
+    def test_android_input_commands_never_reach_the_device_shell_unquoted(self) -> None:
+        self.assertEqual(
+            build_input_commands({"type": "tap", "x": 540, "y": 1200}), ["input tap 540 1200"]
+        )
+        self.assertEqual(
+            build_input_commands(
+                {"type": "swipe", "x": 1, "y": 2, "x2": 3, "y2": 4, "duration_ms": 300}
+            ),
+            ["input swipe 1 2 3 4 300"],
+        )
+        self.assertEqual(
+            build_input_commands({"type": "key", "key": "back"}), ["input keyevent KEYCODE_BACK"]
+        )
+        # Shell metacharacters stay inside single quotes; spaces become %s.
+        self.assertEqual(
+            build_input_commands({"type": "text", "text": "a b; $(id) `x` \"q\""}),
+            ["input text 'a%sb;%s$(id)%s`x`%s\"q\"'"],
+        )
+        self.assertEqual(
+            build_input_commands({"type": "text", "text": "it's"}),
+            ["input text 'it'\\''s'"],
+        )
+        # A literal "%s" must not turn into a space: it is split in two.
+        self.assertEqual(
+            build_input_commands({"type": "text", "text": "100%s"}),
+            ["input text '100%'", "input text 's'"],
+        )
+        for bad in (
+            {"type": "text", "text": "한글"},
+            {"type": "text", "text": "line\nbreak"},
+            {"type": "text", "text": ""},
+            {"type": "key", "key": "power; reboot"},
+            {"type": "tap", "x": "1; reboot", "y": 2},
+            {"type": "shell"},
+        ):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                build_input_commands(bad)
+
+    def test_android_send_input_runs_one_adb_shell_per_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = AndroidAdapter(make_cfg(Path(tmp)))
+            adapter.adb = "/fake/adb"
+            calls: list[tuple[list[str], dict[str, object]]] = []
+
+            def fake_run(cmd, **kwargs):  # type: ignore[no-untyped-def]
+                calls.append((list(cmd), kwargs))
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+            with patch("mobpool.platforms.android.subprocess.run", side_effect=fake_run):
+                adapter.send_input("emulator-5554", {"type": "text", "text": "a%sb"})
+            self.assertEqual(
+                [cmd for cmd, _ in calls],
+                [
+                    ["/fake/adb", "-s", "emulator-5554", "shell", "input text 'a%'"],
+                    ["/fake/adb", "-s", "emulator-5554", "shell", "input text 'sb'"],
+                ],
+            )
+            self.assertEqual(calls[0][1]["timeout"], 5.0)
+
+            failed = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"device offline")
+            with patch("mobpool.platforms.android.subprocess.run", return_value=failed):
+                with self.assertRaisesRegex(RuntimeError, "device offline"):
+                    adapter.send_input("emulator-5554", {"type": "key", "key": "home"})
+
+            adapter.adb = None
+            with self.assertRaisesRegex(RuntimeError, "adb not found"):
+                adapter.send_input("emulator-5554", {"type": "key", "key": "home"})
 
 
 if __name__ == "__main__":
