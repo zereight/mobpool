@@ -126,11 +126,24 @@ def render_index_html(csrf_token: str, default_owner: str) -> str:
         <button id="screen-close" class="btn btn-sm" type="button">Close</button>
       </div>
       <div class="screen-stage">
-        <img id="screen-image" class="screen-image hidden" alt="Live device screen" />
+        <img id="screen-image" class="screen-image hidden" alt="Live device screen" draggable="false" />
         <p id="screen-status" class="screen-status" aria-live="polite"></p>
       </div>
+      <div id="screen-controls" class="screen-controls hidden">
+        <div class="screen-keys">
+          <button id="screen-key-back" class="btn btn-sm" type="button">Back</button>
+          <button id="screen-key-home" class="btn btn-sm" type="button">Home</button>
+          <button id="screen-key-recents" class="btn btn-sm" type="button">Recents</button>
+          <button id="screen-key-delete" class="btn btn-sm" type="button" title="Delete one character">Delete</button>
+          <button id="screen-key-enter" class="btn btn-sm" type="button">Enter</button>
+        </div>
+        <div class="screen-text-row">
+          <input id="screen-text" class="modal-input" type="text" maxlength="500" autocomplete="off" spellcheck="false" placeholder="Type text (ASCII only), then Send" aria-label="Text to type on the device" />
+          <button id="screen-text-send" class="btn btn-sm btn-primary" type="button">Send</button>
+        </div>
+      </div>
       <div class="screen-footer">
-        <span class="screen-hint">View only · refreshes about once a second</span>
+        <span id="screen-hint" class="screen-hint"></span>
         <button id="screen-refresh" class="btn btn-sm btn-quiet" type="button">Refresh now</button>
       </div>
     </div>
@@ -1111,10 +1124,35 @@ select:focus-visible {
   width: auto;
   height: auto;
   max-width: 100%;
-  max-height: calc(100vh - 170px);
+  max-height: calc(100vh - 260px);
   border: 1px solid var(--border);
   border-radius: 8px;
   background: #000000;
+}
+
+.screen-image.is-interactive {
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.screen-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.screen-keys,
+.screen-text-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.screen-text-row .modal-input {
+  flex: 1;
+  min-width: 140px;
 }
 
 .screen-status {
@@ -1395,9 +1433,31 @@ APP_JS = r"""
   function openScreenViewer(dev) {
     closeScreenViewer();
     uiState.openMenuId = null;
-    uiState.screen = { deviceId: dev.device_id, timer: null, objectUrl: null, loading: false };
+    // Control needs a device this GUI reserved; touch forwarding exists for Android only.
+    const reserved = Boolean(dev.owner && dev.owner.is_self && dev.owner.source === "mobpool");
+    const canControl = reserved && dev.platform === "android";
+    uiState.screen = {
+      deviceId: dev.device_id,
+      timer: null,
+      objectUrl: null,
+      loading: false,
+      canControl: canControl,
+      pointer: null,
+      sending: false,
+    };
     document.getElementById("screen-title").textContent = dev.name;
-    document.getElementById("screen-image").classList.add("hidden");
+    const img = document.getElementById("screen-image");
+    img.classList.add("hidden");
+    img.classList.toggle("is-interactive", canControl);
+    document.getElementById("screen-controls").classList.toggle("hidden", !canControl);
+    document.getElementById("screen-text").value = "";
+    let hint = "Click or drag on the screen to control it";
+    if (!canControl) {
+      hint = dev.platform === "ios"
+        ? "View only · iOS control is not available yet"
+        : "View only · start the device from mobpool to control it";
+    }
+    document.getElementById("screen-hint").textContent = hint;
     setScreenStatus("Loading screen...", false);
     document.getElementById("screen-backdrop").classList.remove("hidden");
     loadScreenFrame();
@@ -1465,6 +1525,80 @@ APP_JS = r"""
       session.loading = false;
     }
     if (retryMs > 0) scheduleScreenFrame(session, retryMs);
+  }
+
+  // Sends one input, then refreshes the frame soon after so the result shows.
+  async function sendScreenInput(payload) {
+    const session = uiState.screen;
+    if (!session || !session.canControl || session.sending) return false;
+    session.sending = true;
+    try {
+      await apiPost("/api/input", Object.assign({ device_id: session.deviceId }, payload));
+      if (uiState.screen !== session) return true;
+      setScreenStatus("", false);
+      if (!document.hidden) {
+        if (session.timer) window.clearTimeout(session.timer);
+        session.timer = window.setTimeout(loadScreenFrame, 300);
+      }
+      return true;
+    } catch (err) {
+      if (uiState.screen === session) setScreenStatus(err.message, true);
+      return false;
+    } finally {
+      session.sending = false;
+    }
+  }
+
+  // Position inside the image as 0..1 fractions. The image box equals the
+  // drawn image (no letterboxing), so this maps straight onto device pixels.
+  function screenPointFromEvent(ev) {
+    const rect = document.getElementById("screen-image").getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const clamp = (value) => Math.min(1, Math.max(0, value));
+    return {
+      x: clamp((ev.clientX - rect.left) / rect.width),
+      y: clamp((ev.clientY - rect.top) / rect.height),
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      at: Date.now(),
+    };
+  }
+
+  function onScreenPointerDown(ev) {
+    const session = uiState.screen;
+    if (!session || !session.canControl || ev.button !== 0) return;
+    ev.preventDefault();
+    session.pointer = screenPointFromEvent(ev);
+    if (ev.target.setPointerCapture) ev.target.setPointerCapture(ev.pointerId);
+  }
+
+  function onScreenPointerUp(ev) {
+    const session = uiState.screen;
+    if (!session || !session.pointer) return;
+    const start = session.pointer;
+    session.pointer = null;
+    const end = screenPointFromEvent(ev);
+    if (!end) return;
+    const moved = Math.hypot(end.clientX - start.clientX, end.clientY - start.clientY);
+    if (moved < 8) {
+      sendScreenInput({ type: "tap", x: start.x, y: start.y });
+    } else {
+      sendScreenInput({
+        type: "swipe",
+        x: start.x,
+        y: start.y,
+        x2: end.x,
+        y2: end.y,
+        duration_ms: Math.min(2000, Math.max(100, end.at - start.at)),
+      });
+    }
+  }
+
+  async function sendScreenText() {
+    const input = document.getElementById("screen-text");
+    const text = input.value;
+    if (!text) return;
+    if (await sendScreenInput({ type: "text", text: text })) input.value = "";
   }
 
   async function submitAction(path, payload) {
@@ -2419,6 +2553,24 @@ APP_JS = r"""
       if (ev.target.id === "modal-backdrop") closeModal();
     });
 
+    const screenImage = document.getElementById("screen-image");
+    screenImage.addEventListener("pointerdown", onScreenPointerDown);
+    screenImage.addEventListener("pointerup", onScreenPointerUp);
+    screenImage.addEventListener("pointercancel", () => {
+      if (uiState.screen) uiState.screen.pointer = null;
+    });
+    for (const key of ["back", "home", "recents", "delete", "enter"]) {
+      document.getElementById("screen-key-" + key).addEventListener("click", () => {
+        sendScreenInput({ type: "key", key: key });
+      });
+    }
+    document.getElementById("screen-text-send").addEventListener("click", sendScreenText);
+    document.getElementById("screen-text").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        sendScreenText();
+      }
+    });
     document.getElementById("screen-close").addEventListener("click", closeScreenViewer);
     document.getElementById("screen-refresh").addEventListener("click", loadScreenFrame);
     document.getElementById("screen-backdrop").addEventListener("click", (ev) => {

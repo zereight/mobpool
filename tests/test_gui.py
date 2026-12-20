@@ -73,6 +73,29 @@ class ScreenAdapter(FakeAdapter):
         return b"\xff\xd8frame-%d" % len(self.capture_calls), "image/jpeg"
 
 
+FAKE_PNG_1080X2400 = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    + (1080).to_bytes(4, "big")
+    + (2400).to_bytes(4, "big")
+    + b"fake-pixels"
+)
+
+
+class InputAdapter(ScreenAdapter):
+    """ScreenAdapter that serves PNG frames and records forwarded input."""
+
+    def __init__(self, platform: str, devices: list[DeviceInfo]) -> None:
+        super().__init__(platform, devices)
+        self.inputs: list[tuple[str, dict[str, object]]] = []
+
+    def capture_screenshot(self, device_id: str) -> tuple[bytes, str]:
+        self.capture_calls.append(device_id)
+        return FAKE_PNG_1080X2400, "image/png"
+
+    def send_input(self, device_id: str, event: dict[str, object]) -> None:
+        self.inputs.append((device_id, event))
+
+
 def _request(
     port: int,
     method: str,
@@ -820,6 +843,111 @@ class TestGUI(unittest.TestCase):
                     server.controller._cached_at -= 60.0
                 _request(port, "GET", "/api/screen?device_id=SIM-A", headers=auth)
                 self.assertEqual(ios.list_available_calls, 2)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_screen_input_assets(self) -> None:
+        html_text = render_index_html("token", "mobpool-gui")
+        for needed in ('id="screen-controls"', 'id="screen-text"', 'id="screen-key-back"'):
+            self.assertIn(needed, html_text)
+        for key in ("back", "home", "recents", "delete", "enter"):
+            self.assertIn(f'id="screen-key-{key}"', html_text)
+        self.assertIn('apiPost("/api/input"', APP_JS)
+        # Controls are offered only for devices this GUI reserved.
+        self.assertIn('dev.owner.is_self && dev.owner.source === "mobpool"', APP_JS)
+
+    def test_input_endpoint_forwards_to_own_android_device_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            android = InputAdapter(
+                "android",
+                [
+                    DeviceInfo("android", "Pixel_MINE", "Pixel_MINE", "Booted", "Android 15", runtime_id="emulator-5554"),
+                    DeviceInfo("android", "Pixel_ORPHAN", "Pixel_ORPHAN", "Booted", "Android 15", runtime_id="emulator-5556"),
+                    DeviceInfo("android", "Pixel_THEIRS", "Pixel_THEIRS", "Booted", "Android 15", runtime_id="emulator-5558"),
+                ],
+            )
+            # View works here, but this adapter has no send_input (like iOS today).
+            ios = ScreenAdapter(
+                "ios",
+                [DeviceInfo("ios", "SIM-MINE", "iPhone 17", "Booted", "27.2", runtime_id="SIM-MINE")],
+            )
+            cfg = make_cfg(Path(tmp), owner_label="gui-test")
+            write_claim(cfg, "Pixel_MINE", "android", owner="gui-test", ttl_sec=600)
+            write_claim(cfg, "Pixel_THEIRS", "android", owner="someone-else", ttl_sec=600)
+            write_claim(cfg, "SIM-MINE", "ios", owner="gui-test", ttl_sec=600)
+            _, server = self._screen_server(tmp, ios, android)
+            try:
+                port = server.actual_port
+                token = server.controller.csrf_token
+                origin = f"http://127.0.0.1:{port}"
+
+                def post(payload: dict[str, object], with_token: bool = True) -> tuple[int, dict[str, object]]:
+                    headers = {"Origin": origin, "Content-Type": "application/json"}
+                    if with_token:
+                        headers["X-Mobpool-Token"] = token
+                    status, _, raw = _request(
+                        port, "POST", "/api/input", headers=headers,
+                        body=json.dumps(payload).encode("utf-8"),
+                    )
+                    return status, json.loads(raw.decode("utf-8"))
+
+                tap = {"device_id": "Pixel_MINE", "type": "tap", "x": 0.5, "y": 0.25}
+                self.assertEqual(post(tap, with_token=False)[0], 403)
+
+                # Touches need the frame the user is looking at to map onto.
+                status, body = post(tap)
+                self.assertEqual((status, body["code"]), (501, "unsupported"))
+                # Keys and text do not depend on a frame.
+                self.assertEqual(post({"device_id": "Pixel_MINE", "type": "key", "key": "back"})[0], 200)
+
+                status, _, _ = _request(
+                    port, "GET", "/api/screen?device_id=Pixel_MINE",
+                    headers={"X-Mobpool-Token": token},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(post(tap), (200, {"ok": True}))
+                self.assertEqual(
+                    post({"device_id": "Pixel_MINE", "type": "text", "text": "hi there"})[0], 200
+                )
+                self.assertEqual(
+                    android.inputs,
+                    [
+                        ("emulator-5554", {"type": "key", "key": "back"}),
+                        ("emulator-5554", {"type": "tap", "x": 540, "y": 600}),
+                        ("emulator-5554", {"type": "text", "text": "hi there"}),
+                    ],
+                )
+
+                status, body = post({"device_id": "Pixel_MINE", "type": "text", "text": "한글"})
+                self.assertEqual((status, body["code"]), (400, "invalid"))
+                status, body = post({"device_id": "Pixel_MINE", "type": "tap", "x": 7, "y": 0.5})
+                self.assertEqual((status, body["code"]), (400, "invalid"))
+
+                # Viewable but not controllable: unowned, foreign, unsupported platform.
+                key = {"type": "key", "key": "home"}
+                status, body = post({"device_id": "Pixel_ORPHAN", **key})
+                self.assertEqual((status, body["code"]), (403, "not_owner"))
+                status, body = post({"device_id": "Pixel_THEIRS", **key})
+                self.assertEqual((status, body["code"]), (403, "not_owner"))
+                self.assertIn("someone-else", str(body["error"]))
+                status, body = post({"device_id": "SIM-MINE", **key})
+                self.assertEqual((status, body["code"]), (501, "unsupported"))
+                status, body = post({"device_id": "NOPE", **key})
+                self.assertEqual((status, body["code"]), (404, "not_found"))
+                self.assertEqual(post(key)[0], 400)
+                self.assertEqual(len(android.inputs), 3)
+
+                # Lease handed to another session: input stops on the next request,
+                # even though the cached snapshot still shows it as ours.
+                write_claim(cfg, "Pixel_MINE", "android", owner="agent-b", ttl_sec=600)
+                status, body = post(tap)
+                self.assertEqual((status, body["code"]), (403, "not_owner"))
+                # Lease gone entirely: also refused.
+                claim_path(cfg, "Pixel_MINE").unlink()
+                status, body = post(tap)
+                self.assertEqual((status, body["code"]), (403, "not_owner"))
+                self.assertEqual(len(android.inputs), 3)
             finally:
                 server.shutdown()
                 server.server_close()
