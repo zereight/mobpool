@@ -15,7 +15,13 @@ from mobpool.claims import (
 from mobpool.config import MobpoolConfig
 
 
-def make_cfg(root: Path, owner_label: str = "task-a", workspace: Path | None = None) -> MobpoolConfig:
+def make_cfg(
+    root: Path,
+    owner_label: str = "task-a",
+    workspace: Path | None = None,
+    events_file: Path | None = None,
+    stale_after_min: int = 60,
+) -> MobpoolConfig:
     return MobpoolConfig(
         config_dir=root / "config",
         claims_dir=root / "config" / "claims",
@@ -35,6 +41,8 @@ def make_cfg(root: Path, owner_label: str = "task-a", workspace: Path | None = N
         legacy_sg_claims_dir=root / "sg-claims",
         legacy_ad_claims_dir=root / "ad-claims",
         legacy_sg_pool_file=root / "sg-pool",
+        events_file=events_file,
+        stale_after_min=stale_after_min,
     )
 
 

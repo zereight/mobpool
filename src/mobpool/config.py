@@ -89,6 +89,8 @@ class MobpoolConfig:
     legacy_sg_claims_dir: Path
     legacy_ad_claims_dir: Path
     legacy_sg_pool_file: Path
+    events_file: Path | None = None
+    stale_after_min: int = 60
 
 
 def load_config() -> MobpoolConfig:
@@ -107,6 +109,9 @@ def load_config() -> MobpoolConfig:
     ).expanduser()
     pool_file = Path(
         os.environ.get("MOBPOOL_POOL_FILE", str(config_dir / "pools.json"))
+    ).expanduser()
+    events_file = Path(
+        os.environ.get("MOBPOOL_EVENTS_FILE", str(config_dir / "events.jsonl"))
     ).expanduser()
 
     default_flags = "-no-audio -no-boot-anim -gpu host -no-snapshot-save"
@@ -155,4 +160,8 @@ def load_config() -> MobpoolConfig:
         legacy_sg_pool_file=Path(
             os.environ.get("SIM_GUARD_CONFIG", "~/.config/sim-guard/pool")
         ).expanduser(),
+        events_file=events_file,
+        stale_after_min=_resolve_int(
+            "MOBPOOL_STALE_AFTER_MIN", file_cfg, "stale_after_min", 60
+        ),
     )

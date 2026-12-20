@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from typing import Callable, Sequence
 
 from mobpool.claims import prune_expired_claims
@@ -24,6 +25,7 @@ from mobpool.service import (
     resolve_device_owner,
     slim_device,
 )
+from mobpool.stale import collect_stale, format_stale_report, stale_summary
 
 
 def cmd_init(
@@ -215,6 +217,36 @@ def cmd_owners(
     return 0
 
 
+def cmd_stale(
+    cfg: MobpoolConfig,
+    adapters: dict[str, PlatformAdapter],
+    platform_sel: str,
+    as_json: bool,
+) -> int:
+    """Report booted pool devices that look safe to shut down later.
+
+    Read-only: no device is booted, shut down or re-claimed here.
+    """
+    rows = collect_stale(cfg, adapters, platform_sel)
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "generated_at": time.time(),
+                    "stale_after_min": cfg.stale_after_min,
+                    "read_only": True,
+                    "counts": stale_summary(rows),
+                    "rows": [row.to_dict() for row in rows],
+                },
+                indent=2,
+            )
+        )
+        return 0
+    for line in format_stale_report(rows, cfg.stale_after_min):
+        print(line)
+    return 0
+
+
 def cmd_slim(
     cfg: MobpoolConfig,
     adapters: dict[str, PlatformAdapter],
@@ -294,6 +326,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--platform", choices=("ios", "android", "all"), default="all"
     )
 
+    p_stale = sub.add_parser(
+        "stale",
+        help="Report booted pool devices whose session died (read-only).",
+    )
+    p_stale.add_argument(
+        "--platform", choices=("ios", "android", "all"), default="all"
+    )
+    p_stale.add_argument("--json", action="store_true", dest="as_json")
+
     p_slim = sub.add_parser("slim", help="Apply slimming profile to a device.")
     p_slim.add_argument("device_id")
     p_slim.add_argument("--platform", choices=("ios", "android"), default=None)
@@ -358,6 +399,10 @@ def run_cli(
         )
     if command == "owners":
         return cmd_owners(config, resolved_adapters, args.platform)
+    if command == "stale":
+        as_json = getattr(args, "as_json", False)
+        platform = getattr(args, "platform", "all")
+        return cmd_stale(config, resolved_adapters, platform, as_json)
     if command == "slim":
         return cmd_slim(
             config, resolved_adapters, args.device_id, args.platform, args.force

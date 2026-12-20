@@ -15,6 +15,7 @@ Use `mobpool` before booting or shutting down any iOS simulator or Android emula
 4. **Renew long sessions** with `mobpool renew <id>` before the TTL expires (default 60m). Run it from the workspace you acquired from; `BLOCKED` means another session holds that lease, so leave it alone.
 5. **Release when done** with `mobpool release <id>` (pass `--keep-apps` if you want installed apps preserved).
 6. **Use Argent for UI interaction** against the `UDID` (iOS) or `emulator-XXXX` serial (Android) returned by `mobpool acquire`.
+7. **Do not shut down a device just because `mobpool stale` calls it a candidate.** The report is a hint for a human; it never releases, shuts down or re-claims anything by itself.
 
 ## Commands
 
@@ -26,6 +27,7 @@ mobpool acquire --platform android --owner <task>
 mobpool renew <id> --ttl 3600                  # extend your own lease (heartbeat)
 mobpool release <id>                           # clean apps, shut down, unclaim
 mobpool owners                                 # list all claimed devices
+mobpool stale                                  # read-only report of pool devices whose session died
 mobpool slim <id> [--force]                    # apply slim profile (blocks foreign-owned devices without --force)
 mobpool gui [--port 8765] [--no-open]          # open unified iOS + Android local web dashboard
 ```

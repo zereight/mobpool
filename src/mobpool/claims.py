@@ -13,6 +13,8 @@ import time
 from typing import Callable
 
 from mobpool.config import MobpoolConfig
+from mobpool.events import EVENT_EXPIRE, append_event
+from mobpool.procs import AncestorProcess
 
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -28,6 +30,8 @@ class ClaimRecord:
     updated_at: float
     expires_at: float
     ttl_sec: int
+    session: str = ""
+    ancestors: tuple[AncestorProcess, ...] = ()
 
     def remaining_sec(self, now: float | None = None) -> int:
         current = time.time() if now is None else now
@@ -43,10 +47,19 @@ class ClaimRecord:
             "updated_at": self.updated_at,
             "expires_at": self.expires_at,
             "ttl_sec": self.ttl_sec,
+            "session": self.session,
+            "ancestors": [ancestor.to_dict() for ancestor in self.ancestors],
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> "ClaimRecord":
+        raw_ancestors = data.get("ancestors")
+        ancestors: list[AncestorProcess] = []
+        if isinstance(raw_ancestors, list):
+            for item in raw_ancestors:
+                parsed = AncestorProcess.from_dict(item)
+                if parsed is not None:
+                    ancestors.append(parsed)
         return cls(
             device_id=str(data["device_id"]),
             platform=str(data.get("platform", "unknown")),
@@ -56,6 +69,8 @@ class ClaimRecord:
             updated_at=float(data.get("updated_at", 0.0)),
             expires_at=float(data.get("expires_at", 0.0)),
             ttl_sec=int(data.get("ttl_sec", 0)),
+            session=str(data.get("session", "") or ""),
+            ancestors=tuple(ancestors),
         )
 
 
@@ -145,11 +160,15 @@ def write_claim(
     ttl_sec: int | None = None,
     now: float | None = None,
     workspace: str | None = None,
+    session: str | None = None,
+    ancestors: tuple[AncestorProcess, ...] | None = None,
 ) -> ClaimRecord:
     current = time.time() if now is None else now
     ttl = cfg.default_ttl_sec if ttl_sec is None else max(60, int(ttl_sec))
     label = (owner or "").strip() or _default_owner_label(cfg)
     resolved_workspace = str(cfg.workspace) if workspace is None else workspace
+    if session is None:
+        session = os.environ.get("MOBPOOL_SESSION", "")
     record = ClaimRecord(
         device_id=device_id,
         platform=platform,
@@ -159,6 +178,8 @@ def write_claim(
         updated_at=current,
         expires_at=current + ttl,
         ttl_sec=ttl,
+        session=str(session or "").strip(),
+        ancestors=tuple(ancestors or ()),
     )
     target = claim_path(cfg, device_id)
     _atomic_write_json(target, record.to_dict())
@@ -204,6 +225,8 @@ def renew_claim(
         updated_at=current,
         expires_at=current + ttl,
         ttl_sec=ttl,
+        session=existing.session,
+        ancestors=existing.ancestors,
     )
     target = claim_path(cfg, device_id)
     _atomic_write_json(target, updated.to_dict())
@@ -234,7 +257,20 @@ def prune_expired_claims(cfg: MobpoolConfig, now: float | None = None) -> int:
                 path.unlink()
                 removed += 1
             except OSError:
-                pass
+                continue
+            append_event(
+                cfg,
+                EVENT_EXPIRE,
+                device_id=record.device_id,
+                platform=record.platform,
+                owner=record.owner,
+                workspace=record.workspace,
+                observed_at=current,
+                expires_at=record.expires_at,
+                ttl_sec=record.ttl_sec,
+                session=record.session,
+                record=record.to_dict(),
+            )
     return removed
 
 

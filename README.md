@@ -242,8 +242,39 @@ sequenceDiagram
 | `mobpool renew <id>` | `--ttl SEC`, `--force` | Extends an active TTL lease (heartbeat) by UDID, AVD name, or `emulator-XXXX` serial; refuses leases owned by another session unless `--force` |
 | `mobpool release <id>` | `--keep-apps`, `--force` | Refuses to kill non-self owned devices unless `--force`; cleans user apps, shuts down, and removes lease |
 | `mobpool owners` | `--platform ios\|android\|all` | Lists all currently claimed devices and their resolved owner source |
+| `mobpool stale` | `--platform ios\|android\|all`, `--json` | Read-only report of booted pool devices whose lease expired and whose recorded session processes are gone; never boots, shuts down or releases anything |
 | `mobpool slim <id>` | `--platform ios\|android`, `--force` | Applies the slimming profile (`simslim on` / `avdslim on`); blocks non-self owned devices unless `--force` |
 | `mobpool gui` | `--host HOST`, `--port PORT`, `--no-open` | Launches the unified local web dashboard (`127.0.0.1`, `localhost`, or `::1` only; default port `8765`) |
+
+---
+
+## Lease Event Log & Stale Report (`mobpool stale`)
+
+A lease file only says "who owns this device right now"; when it expires the file is deleted and the history is gone. `mobpool` therefore appends every lease state change to `~/.config/mobpool/events.jsonl` (one JSON object per line, override with `MOBPOOL_EVENTS_FILE`):
+
+| Event | Written when |
+|---|---|
+| `acquire` | A lease was written; records owner, workspace, TTL, expiry, `MOBPOOL_SESSION` and the ancestor process chain of the acquiring `mobpool` process |
+| `renew` | A lease was extended |
+| `renew_miss` | A renew was attempted but no active lease existed |
+| `release` | A device was released (records whether `--force` was used) |
+| `expire` | An expired lease file was deleted; carries the full deleted lease and the observation time |
+| `stale_seen` | `mobpool stale` reported a device as a candidate |
+
+The `acquire` event stores the ancestor processes (pid, process start time, command) of the `mobpool` process, up to but not including `launchd`. A recorded pid only counts as alive when the pid *and* its start time match, so a reused pid is never mistaken for the original process.
+
+`mobpool stale` is a **read-only** report over the booted pool devices. It labels each device `candidate` or `keep`:
+
+- `candidate` — the lease expired more than `MOBPOOL_STALE_AFTER_MIN` minutes ago, the recorded ancestor processes are all gone, and nobody owns the device (no app, no external claim).
+- `keep` — with the reason: `no history`, `claim active`, `app running`, `owned by another session`, `no expiry record`, `lease not expired`, `no ancestor record`, or `ancestor alive`.
+
+```bash
+mobpool stale                    # human readable report
+mobpool stale --platform ios     # one platform only
+mobpool stale --json             # machine readable report
+```
+
+The command never boots, shuts down, releases or re-claims a device, and it changes nothing about how `acquire` behaves. Deciding to shut a candidate down stays a deliberate, human step.
 
 ---
 
@@ -343,6 +374,9 @@ ln -sf "$PWD/dist/mobpool.app/Contents/Resources/bin/mobpool" ~/.local/bin/mobpo
 | `MOBPOOL_APP_ID` | `app_id` | unset | Bundle/package ID treated as an active owner while running |
 | `MOBPOOL_WORKTREE_CLAIMS_DIR` | `worktree_claims_dir` | unset | Directory of `<device_id>/owner` external worktree claim files (also checks `RB_CLAIMS`) |
 | `MOBPOOL_FORCE_RELEASE` | — | `0` | Set `1` to bypass non-self owner protection on `release` |
+| `MOBPOOL_SESSION` | — | unset | Optional session label written into new leases and the event log |
+| `MOBPOOL_EVENTS_FILE` | — | `<config_dir>/events.jsonl` | Append-only JSONL log of lease events (`acquire`, `renew`, `renew_miss`, `release`, `expire`, `stale_seen`) |
+| `MOBPOOL_STALE_AFTER_MIN` | `stale_after_min` | `60` | Minutes a lease must have been expired before `mobpool stale` may call a device a candidate |
 
 ---
 
