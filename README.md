@@ -12,12 +12,6 @@
 
 *Stop parallel AI agents from melting your Mac or killing each other's simulators and emulators.*
 
-<br/>
-
-<img src="docs/assets/gui-overview.png" alt="mobpool unified web dashboard showing a running slim iOS simulator, an externally owned device locked from takeover, and ready Android emulators" width="820" />
-
-<p><sub>Manage iOS simulators and Android emulators in one local dashboard — one-click slim start, live RAM and cap guardrails, TTL leases, and automatic protection for devices owned by other sessions.</sub></p>
-
 </div>
 
 ---
@@ -53,15 +47,12 @@ cd mobpool && pip install -e .
 
 </details>
 
-### 2. Launch (Humans) or Register Skill (AI Agents)
-
-**For humans — open the local web dashboard:**
+### 2. Set Up a Pool and Register the Skill
 
 ```bash
-mobpool gui
+mobpool init --platform all   # pick and slim pool devices once
+mobpool audit                 # see what is running and who owns it
 ```
-
-Opens `http://127.0.0.1:8765/`. On first run, click **Auto-pick best devices** (or run `mobpool init --platform all`), then click **Start iOS** or **Start Android**.
 
 **For AI coding agents — register [`skill/SKILL.md`](skill/SKILL.md):**
 
@@ -77,14 +68,6 @@ Once linked, agents (Codex, Claude Code, Cursor, OpenMyBot, etc.) automatically 
 ---
 
 ## See It in Action
-
-### Web Dashboard (`mobpool gui`)
-
-<div align="center">
-<img src="docs/assets/gui-demo.gif" alt="mobpool web dashboard demo: starting a slim iOS simulator, extending its lease with +1h, starting an Android emulator, and hitting the 2/2 concurrency cap guardrail" width="820" />
-</div>
-
-<p align="center"><sub>One-click <strong>Start iOS</strong> (slim boot + 1h TTL) → <strong>+1h</strong> lease renewal → <strong>Start Android</strong> with live progress → automatic <strong>2 / 2</strong> concurrency cap guardrail preventing Mac overload.</sub></p>
 
 ### CLI Multi-Agent Guardrail
 
@@ -126,10 +109,9 @@ When multiple AI coding agents (Claude Code, Codex, Cursor, OpenMyBot, etc.) run
 
 ## Why `mobpool`?
 
-`mobpool` owns **device lifecycle** (pool selection, concurrency caps, host memory floor, atomic boot locks, TTL leases, and slim booting) and hands off **UI interaction** to your driver of choice (such as Argent, Maestro, Appium, `simctl`, or `adb`). The CLI that agents use stays lifecycle-only; the dashboard additionally lets humans see a running device's screen and, for Android emulators they reserved, click, drag, and type on it.
+`mobpool` owns **device lifecycle** (pool selection, concurrency caps, host memory floor, atomic boot locks, TTL leases, and slim booting) and hands off **UI interaction** to your driver of choice (such as Argent, Maestro, Appium, `simctl`, or `adb`).
 
 - **One CLI for iOS + Android** — Same `init`, `audit`, `preflight`, `acquire`, `renew`, `release`, `owners`, and `slim` workflow across both platforms.
-- **Unified Local Web GUI (`mobpool gui`)** — Manage iOS simulators and Android emulators together in one browser dashboard (`127.0.0.1` loopback-only, CSRF/Origin/CSP protected, zero external dependencies).
 - **TTL + heartbeat leases** — Leases persist across transient agent subprocesses and auto-expire if a session crashes without cleanup.
 - **Atomic boot lock** — `mkdir`-based lock with dead-PID stale-lock recovery prevents concurrent agents from racing past your device caps.
 - **Host memory & cap guardrails** — Enforces per-platform caps (`IOS_CAP`, `ANDROID_CAP`), machine-wide `TOTAL_CAP`, and a macOS `memory_pressure` free-memory floor before booting.
@@ -148,15 +130,13 @@ flowchart LR
 
     subgraph Core["mobpool Core (Python stdlib)"]
         CLI["mobpool CLI<br/>init · audit · preflight · acquire · renew · release"]
-        GUI["mobpool GUI<br/>Local Web Dashboard (127.0.0.1)"]
-        SVC["Shared Service Layer<br/>(service.py)"]
+        SVC["Service Layer<br/>(service.py)"]
         LOCK["Atomic Boot Lock<br/>(mkdir + stale PID recovery)"]
         GUARD["Caps & Memory Floor<br/>(IOS/ANDROID/TOTAL + memory_pressure)"]
         CLAIMS["Owner & TTL Lease Resolver<br/>(TTL leases · worktrees · sim-guard · live app)"]
         POOL["Pool Store<br/>(~/.config/mobpool/pools.json)"]
 
         CLI --> SVC
-        GUI --> SVC
         SVC --> LOCK
         SVC --> GUARD
         SVC --> CLAIMS
@@ -223,7 +203,6 @@ sequenceDiagram
 | **Host Guard** | **macOS `memory_pressure`** | Built-in (macOS) | Checks free memory % before booting (gracefully skipped if unavailable) |
 | **iOS** | **Xcode Command Line Tools** (`xcrun simctl`, `plutil`) | Required for iOS | Lists, inspects, cleans apps, resets keychain on iOS simulators |
 | **iOS** | **[`simslim`](https://github.com/mobai-app/simslim)** | Required for iOS | Boots simulators in slim mode, disables background daemons, reports RAM/CPU (`brew install mobai-app/tap/simslim`) |
-| **iOS** | **[AXe](https://github.com/cameroncooke/AXe)** (`axe`) | Optional | Lets the dashboard's screen viewer forward clicks, drags, keys and text to iOS simulators you reserved; and gives the viewer a live screen stream; without it they stay view-only at about one frame a second (`brew install cameroncooke/axe/axe`) |
 | **Android** | **Android SDK `platform-tools`** (`adb`) | Required for Android | Maps AVDs to `emulator-XXXX` serials, waits for boot, cleans apps, shuts down |
 | **Android** | **Android SDK `emulator`** + ≥1 AVD | Required for Android | Lists AVDs and boots emulators (`$ANDROID_HOME/emulator/emulator`) |
 | **Android** | **`avdslim`** | Optional | Applies AVD slim profile; if absent, `mobpool` falls back to lightweight boot flags (`-no-audio -no-boot-anim -gpu host -no-snapshot-save`) |
@@ -244,7 +223,6 @@ sequenceDiagram
 | `mobpool owners` | `--platform ios\|android\|all` | Lists all currently claimed devices and their resolved owner source |
 | `mobpool stale` | `--platform ios\|android\|all`, `--json` | Read-only report of booted pool devices whose lease expired and whose recorded session processes are gone; never boots, shuts down or releases anything |
 | `mobpool slim <id>` | `--platform ios\|android`, `--force` | Applies the slimming profile (`simslim on` / `avdslim on`); blocks non-self owned devices unless `--force` |
-| `mobpool gui` | `--host HOST`, `--port PORT`, `--no-open` | Launches the unified local web dashboard (`127.0.0.1`, `localhost`, or `::1` only; default port `8765`) |
 
 ---
 
@@ -284,59 +262,11 @@ The command never boots, shuts down, releases or re-claims a device, and it chan
 
 ---
 
-## Unified Local Web GUI (`mobpool gui`)
+## Seeing a Device's Screen
 
-Manage iOS simulators and Android emulators from one local browser dashboard instead of switching between Xcode Devices and Android Studio Device Manager. Because it runs on Python's standard library, there are no extra dependencies and no macOS code-signing or Apple Developer account requirements.
+`mobpool` has no screen viewer. To look at a device you acquired, open the Simulator app (`open -a Simulator`) or the Android emulator window; for automated taps and screenshots use a UI driver such as Argent, Maestro or Appium against the acquired `UDID` or `emulator-XXXX`.
 
-### Launch
-
-```bash
-# Start on http://127.0.0.1:8765/ and open in your default browser
-mobpool gui
-
-# Bind an automatic free port and print the URL without opening a browser
-mobpool gui --port 0 --no-open
-
-# Use a custom loopback host/port (only 127.0.0.1, localhost, or ::1 are allowed)
-mobpool gui --host localhost --port 9000
-```
-
-Press `Ctrl+C` in the terminal to stop the local server.
-
-### Dashboard Workflow
-
-- **At-a-glance status & one-click start**: The top bar shows running slots and macOS free RAM (`0 / 2 running · 64% RAM free`) and auto-refreshes every 8 seconds while the tab is visible. Click **Start iOS** or **Start Android** to boot the next available slim device from your **Quick-start** list.
-- **Running**: Always pinned at the top with plain status (`Yours · 52m left`, `In use by <owner>`, or `Started outside mobpool`), RAM usage, one-click ID copy, **View screen** (a live look at the device: iOS simulators with `axe` stream at up to 8 frames a second at half size, everything else is refreshed about once a second; hidden for devices another session is using. On a device you started from mobpool you can also click, drag, type ASCII text, and press keys: Back / Home / Recents / Delete / Enter on Android emulators, Home / Delete / Enter on iOS simulators. iOS control needs the optional `axe` CLI and types US key positions, so keep the simulator keyboard on English; iOS may auto-replace quotes and dashes. Clicks made in quick succession are sent in order, and a drag is replayed on the device after you release the mouse, in at most 0.8s. A running device with no reservation (started outside mobpool, or its reservation ran out) is view-only until you press **Control** in the viewer: after a confirmation it is reserved for you without a restart, and from then on **Stop & clean** treats it as yours. Devices another session reserved or is running the configured app on cannot be taken this way, and if the last reservation ran out while its session still looks alive you are asked once more. iOS simulators without `axe` stay view-only), **+1h** (adds one hour to your reservation), **Stop & clean** (or **Force stop** with confirmation if used by another session), and a `⋯` menu for **Stop (keep apps)**, **Optimize RAM (Slim)**, or pinning.
-- **Quick-start**: Lists your pinned pool devices with simple `All / iOS / Android` tabs and a single **Start** button per device (disabled when another session owns the device or when caps/memory limits are reached). When no pool is configured yet, click **Auto-pick best devices**.
-- **Other installed devices**: Collapsed by default so unused simulators stay out of the way. Expand or type in **Search devices...** to **Start** any installed device directly (with slim setup applied automatically) or **Pin** it to Quick-start.
-- **No settings screen**: Devices you start are labeled `mobpool-gui` (or your configured owner) and reserved for the configured default TTL. **Recent activity** appears at the bottom only after you run an action.
-
-### Guardrails & Localhost Security
-
-- **Same guardrails as the CLI**: Every action goes through the shared `service.py` layer, enforcing atomic boot locks, concurrency caps, the macOS free-memory floor, and ownership checks. Foreign-owned devices (whether running or shut down) cannot be pinned or slimmed without explicit confirmation, and pinning an already-booted device never triggers a forced reboot.
-- **Loopback-only & CSRF-protected**: Refuses non-loopback `--host` values, sends a strict CSP header, and validates `Host`, `Origin`, `Sec-Fetch-Site`, and a per-session `X-Mobpool-Token` header on every mutating request. Screen frames (`GET /api/screen`) require the same per-session token, are refused for devices leased by another session, and run at most one capture per device at a time without taking the boot lock. While a viewer is open on an iOS simulator, the dashboard keeps one `axe stream-video` process (frames) and one `axe serve` process (touches and keys) for it: at most two streams at once, the lease is still checked on every frame and every input, and both processes stop a few seconds after the viewer closes, when the device is released, and when the dashboard exits. If either cannot start or stops answering, the viewer falls back to screenshots and one `axe` run per input. Input (`POST /api/input`) goes through the full mutating-request checks and is accepted only for a running device this dashboard currently leases; text is limited to printable ASCII, is quoted before it reaches `adb shell` on Android, and is passed to `axe` on standard input (never as an argument) on iOS.
-
-### macOS App (`Mobpool.app`, optional)
-
-`Mobpool.app` hosts the same dashboard in a native window and bundles the CLI as a zipapp. No Python runtime is bundled: a Python 3.10+ interpreter is discovered at launch, and the app is ad-hoc signed (not notarized) for the host architecture (Apple Silicon).
-
-```bash
-# Build dist/mobpool.app on macOS
-python3 scripts/build_macos_app.py
-open dist/mobpool.app
-
-# A copy downloaded from CI artifacts carries a Gatekeeper quarantine flag; clear it once:
-xattr -dr com.apple.quarantine dist/mobpool.app
-
-# Optional: put the bundled CLI on PATH for agents/scripts.
-# This links the CLI wrapper, never the GUI binary: bare `mobpool` still means `audit`.
-ln -sf "$PWD/dist/mobpool.app/Contents/Resources/bin/mobpool" ~/.local/bin/mobpool
-```
-
-- **Python discovery**: `MOBPOOL_PYTHON` override, then Homebrew (`/opt/homebrew/bin/python3`, `/usr/local/bin/python3`), the python.org framework, then `PATH`; `/usr/bin/python3` is last and only accepted when it reports 3.10+. With no qualifying interpreter the app shows an alert with install guidance instead of failing silently.
-- **Lifetime**: quitting the app — even force-quit — stops the bundled GUI server, so no orphan server process is left behind.
-- **CI**: `.github/workflows/macos-app.yml` builds the app for every PR and `main` push, smoke-tests the CLI wrapper and GUI server (HTTP response, `SIGTERM` shutdown, stdin-EOF shutdown), and uploads `mobpool-macos.zip` as a workflow artifact.
-- **Releases**: pushing a version tag that matches `pyproject.toml` (e.g. `v0.1.0` for version `0.1.0`) runs `.github/workflows/macos-release.yml`, which rebuilds and smoke-tests the app and attaches `mobpool-macos-<tag>.zip` to a GitHub Release. Notarization is still out of scope: downloaded copies are ad-hoc signed and need the quarantine removal above.
+The web dashboard (`mobpool gui`) and the macOS app were removed after `v0.1.0`; that release still carries the last app build.
 
 ---
 
@@ -407,26 +337,21 @@ A lease can only be renewed by the session that holds it: the same `MOBPOOL_OWNE
 mobpool/
 ├── .githooks/pre-commit         # Blocks commits that stage this machine's device IDs
 ├── bin/mobpool                  # Executable CLI entrypoint
-├── docs/assets/                 # README dashboard screenshot & demo GIF
-├── macos/
-│   ├── MobpoolApp.swift         # GUI app shell (AppKit + WKWebView)
-│   └── mobpool-cli.sh           # Bundled CLI wrapper (copied into the .app)
 ├── pyproject.toml               # Python 3.10+ packaging (zero dependencies)
 ├── scripts/
-│   ├── build_macos_app.py       # Builds dist/mobpool.app (zipapp + swiftc + ad-hoc sign)
-│   ├── smoke_macos_app.sh       # Bundle/CLI/GUI smoke test shared by CI workflows
 │   └── check_no_device_ids.py   # Device-ID check the pre-commit hook runs
 ├── skill/SKILL.md               # Drop-in AI agent skill instructions
 ├── src/mobpool/
 │   ├── cli.py                   # Unified CLI subcommands
-│   ├── service.py               # Shared CLI & GUI lifecycle/pool/audit logic
-│   ├── gui.py                   # Localhost-only HTTP server & async job controller
-│   ├── gui_assets.py            # Embedded HTML/CSS/JS dashboard assets
+│   ├── service.py               # Lifecycle/pool/audit logic behind the CLI
 │   ├── config.py                # Env + local config.json loader
 │   ├── claims.py                # TTL leases & external owner resolution
 │   ├── lock.py                  # Atomic mkdir boot/state locks + stale recovery
 │   ├── memory.py                # macOS memory_pressure check
 │   ├── pool_store.py            # Pool persistence (~/.config/mobpool/pools.json)
+│   ├── events.py                # Append-only lease event log (events.jsonl)
+│   ├── procs.py                 # Process table & recorded session ancestors
+│   ├── stale.py                 # Read-only stale device report
 │   └── platforms/
 │       ├── base.py              # PlatformAdapter interface
 │       ├── ios.py               # xcrun simctl + simslim adapter

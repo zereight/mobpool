@@ -10,7 +10,6 @@ from typing import Callable, Sequence
 
 from mobpool.claims import prune_expired_claims
 from mobpool.config import MobpoolConfig, load_config
-from mobpool.gui import serve_gui
 from mobpool.memory import mac_free_memory_pct
 from mobpool.platforms.base import PlatformAdapter
 from mobpool.service import (
@@ -262,24 +261,6 @@ def cmd_slim(
     return result.exit_code
 
 
-def cmd_gui(
-    cfg: MobpoolConfig,
-    adapters: dict[str, PlatformAdapter],
-    host: str,
-    port: int,
-    no_open: bool,
-    free_pct_fn: Callable[[], int | None],
-) -> int:
-    return serve_gui(
-        cfg,
-        adapters=adapters,
-        free_pct_fn=free_pct_fn,
-        host=host,
-        port=port,
-        open_browser=not no_open,
-    )
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mobpool",
@@ -344,26 +325,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bypass ownership protection when slimming a booted device.",
     )
 
-    p_gui = sub.add_parser(
-        "gui", help="Launch local web dashboard to manage iOS & Android together."
-    )
-    p_gui.add_argument(
-        "--host",
-        default="127.0.0.1",
-        help="Loopback bind host (127.0.0.1, localhost, or ::1).",
-    )
-    p_gui.add_argument(
-        "--port",
-        type=int,
-        default=8765,
-        help="Local HTTP port (use 0 for an automatic free port).",
-    )
-    p_gui.add_argument(
-        "--no-open",
-        action="store_true",
-        help="Do not automatically open the dashboard URL in a browser.",
-    )
-
     return parser
 
 
@@ -406,15 +367,6 @@ def run_cli(
     if command == "slim":
         return cmd_slim(
             config, resolved_adapters, args.device_id, args.platform, args.force
-        )
-    if command == "gui":
-        return cmd_gui(
-            config,
-            resolved_adapters,
-            args.host,
-            args.port,
-            args.no_open,
-            free_pct_fn,
         )
     parser.print_help()
     return 2
