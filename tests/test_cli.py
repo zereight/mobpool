@@ -5,10 +5,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from mobpool.cli import run_cli
+from mobpool.cli import build_parser, run_cli
 from mobpool.claims import read_active_claim, write_claim
 from mobpool.platforms.base import DeviceInfo
 from mobpool.service import ServiceResult
@@ -138,7 +138,7 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("RELEASED Example_AVD_1", buf.getvalue())
 
-    def test_cli_slim_respects_ownership_and_gui_rejects_non_loopback(self) -> None:
+    def test_cli_slim_respects_ownership(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg_a = make_cfg(root, owner_label="agent-a", workspace=root / "ws-a")
@@ -175,16 +175,13 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("slimmed SIM-1", buf.getvalue())
 
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                rc = run_cli(
-                    ["gui", "--host", "0.0.0.0", "--no-open"],
-                    cfg=cfg_a,
-                    adapters=adapters,
-                    free_pct_fn=lambda: 60,
-                )
-            self.assertEqual(rc, 2)
-            self.assertIn("non-loopback", buf.getvalue())
+    def test_cli_has_no_gui_command(self) -> None:
+        self.assertNotIn("gui", build_parser().format_help())
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+            run_cli(["gui"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("invalid choice: 'gui'", err.getvalue())
 
     def test_cli_preflight_collects_audit_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

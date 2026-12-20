@@ -181,35 +181,6 @@ def _history_facts(history: list[dict[str, Any]]) -> dict[str, Any]:
     return facts
 
 
-def previous_lease_holder(
-    cfg: MobpoolConfig,
-    device_id: str,
-    table: Mapping[int, ProcessRow] | None = None,
-) -> dict[str, Any] | None:
-    """The session that may still be using a device whose lease is gone.
-
-    Looks at the last lease cycle only.  Returns its owner and the names of
-    its recorded processes that are still alive when that lease was never
-    released; ``None`` when nothing points at a live previous holder.
-    """
-    facts = _history_facts(_lease_history(read_events(cfg, device_id=device_id)))
-    if not facts["has_acquire"] or facts["released"]:
-        return None
-    ancestors = facts["ancestors"]
-    if not ancestors:
-        return None
-    rows = table if table is not None else read_process_table()
-    commands = alive_ancestor_commands(ancestors, rows)
-    alive, _total = alive_ancestors(ancestors, rows)
-    if alive <= 0:
-        return None
-    return {
-        "owner": facts["last_owner"],
-        "workspace": facts["last_workspace"],
-        "commands": list(commands),
-    }
-
-
 def _evaluate_device(
     cfg: MobpoolConfig,
     adapter: PlatformAdapter,

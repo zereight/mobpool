@@ -30,7 +30,6 @@ mobpool release <id>                           # clean apps, shut down, unclaim
 mobpool owners                                 # list all claimed devices
 mobpool stale                                  # read-only report of pool devices whose session died
 mobpool slim <id> [--force]                    # apply slim profile (blocks foreign-owned devices without --force)
-mobpool gui [--port 8765] [--no-open]          # open unified iOS + Android local web dashboard
 ```
 
 Optional, for replaying a flow on the one device you acquired:
