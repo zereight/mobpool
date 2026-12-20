@@ -11,20 +11,30 @@ import time
 from typing import Any, Callable
 
 from mobpool.claims import (
+    ClaimRecord,
     OwnerInfo,
     prune_expired_claims,
+    read_active_claim,
     remove_claim,
     renew_claim,
     resolve_owner,
     write_claim,
 )
 from mobpool.config import MobpoolConfig
+from mobpool.events import (
+    EVENT_ACQUIRE,
+    EVENT_RELEASE,
+    EVENT_RENEW,
+    EVENT_RENEW_MISS,
+    append_event,
+)
 from mobpool.lock import LockTimeoutError, acquire_lock, state_lock
 from mobpool.memory import mac_free_memory_pct
 from mobpool.platforms.android import AndroidAdapter
 from mobpool.platforms.base import DeviceInfo, PlatformAdapter
 from mobpool.platforms.ios import IOSAdapter
 from mobpool.pool_store import load_pools, save_pools
+from mobpool.procs import AncestorProcess, capture_ancestors
 
 
 @dataclass(frozen=True)
@@ -891,6 +901,26 @@ def set_pool_membership(
     )
 
 
+def _record_acquire_event(
+    cfg: MobpoolConfig,
+    record: ClaimRecord,
+    ancestors: tuple[AncestorProcess, ...],
+) -> None:
+    """Append the `acquire` event for a freshly written lease."""
+    append_event(
+        cfg,
+        EVENT_ACQUIRE,
+        device_id=record.device_id,
+        platform=record.platform,
+        owner=record.owner,
+        workspace=record.workspace,
+        ttl_sec=record.ttl_sec,
+        expires_at=record.expires_at,
+        session=record.session,
+        ancestors=[ancestor.to_dict() for ancestor in ancestors],
+    )
+
+
 def acquire_device(
     cfg: MobpoolConfig,
     adapters: dict[str, PlatformAdapter],
@@ -1002,6 +1032,7 @@ def acquire_device(
                     adapter.prepare_pool_device(target_dev.device_id)
                 _emit(f"Booting {platform} device {target_dev.device_id}...")
                 target_id = adapter.boot_and_slim(target_dev.device_id)
+                ancestors = capture_ancestors()
                 with state_lock(cfg.config_dir):
                     record = write_claim(
                         cfg,
@@ -1010,7 +1041,9 @@ def acquire_device(
                         owner=owner,
                         ttl_sec=ttl_sec,
                         workspace=claim_workspace,
+                        ancestors=ancestors,
                     )
+                _record_acquire_event(cfg, record, ancestors)
                 return ServiceResult(
                     ok=True,
                     exit_code=0,
@@ -1057,6 +1090,7 @@ def acquire_device(
 
                 _emit(f"Booting {platform} pool device {candidate_id}...")
                 target_id = adapter.boot_and_slim(candidate_id)
+                ancestors = capture_ancestors()
                 with state_lock(cfg.config_dir):
                     record = write_claim(
                         cfg,
@@ -1065,7 +1099,9 @@ def acquire_device(
                         owner=owner,
                         ttl_sec=ttl_sec,
                         workspace=claim_workspace,
+                        ancestors=ancestors,
                     )
+                _record_acquire_event(cfg, record, ancestors)
                 return ServiceResult(
                     ok=True,
                     exit_code=0,
@@ -1145,12 +1181,30 @@ def renew_device(
     except LockTimeoutError as exc:
         return ServiceResult(ok=False, exit_code=1, message=str(exc))
     if record is None:
+        append_event(
+            cfg,
+            EVENT_RENEW_MISS,
+            device_id=canonical_id,
+            platform=(dev.platform if dev is not None else ""),
+        )
         return ServiceResult(
             ok=False,
             exit_code=1,
             message=f"No active claim found for {canonical_id}.",
         )
     remaining = record.remaining_sec()
+    append_event(
+        cfg,
+        EVENT_RENEW,
+        device_id=record.device_id,
+        platform=record.platform,
+        owner=record.owner,
+        workspace=record.workspace,
+        ttl_sec=record.ttl_sec,
+        expires_at=record.expires_at,
+        remaining_sec=remaining,
+        session=record.session,
+    )
     return ServiceResult(
         ok=True,
         exit_code=0,
@@ -1212,9 +1266,27 @@ def release_device(
         )
     try:
         with state_lock(cfg.config_dir):
+            claim = read_active_claim(cfg, canonical_id)
             remove_claim(cfg, canonical_id)
     except LockTimeoutError:
+        claim = read_active_claim(cfg, canonical_id)
         remove_claim(cfg, canonical_id)
+    append_event(
+        cfg,
+        EVENT_RELEASE,
+        device_id=canonical_id,
+        platform=(dev.platform if dev is not None else adapter.platform),
+        owner=(
+            claim.owner
+            if claim is not None
+            else (owner.label if owner is not None else "")
+        ),
+        workspace=(claim.workspace if claim is not None else ""),
+        session=(claim.session if claim is not None else ""),
+        force=bool(force or force_env),
+        keep_apps=bool(keep_apps),
+        owner_source=(owner.source if owner is not None else ""),
+    )
     return ServiceResult(
         ok=True,
         exit_code=0,
