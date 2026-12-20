@@ -8,7 +8,7 @@ import os
 import struct
 import subprocess
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from mobpool.claims import (
     ClaimRecord,
@@ -34,7 +34,8 @@ from mobpool.platforms.android import AndroidAdapter
 from mobpool.platforms.base import DeviceInfo, PlatformAdapter
 from mobpool.platforms.ios import IOSAdapter
 from mobpool.pool_store import load_pools, save_pools
-from mobpool.procs import AncestorProcess, capture_ancestors
+from mobpool.procs import AncestorProcess, ProcessRow, capture_ancestors
+from mobpool.stale import previous_lease_holder
 
 
 @dataclass(frozen=True)
@@ -342,7 +343,7 @@ def ensure_device_controllable(
     if not isinstance(owner, dict):
         raise DeviceInputError(
             "not_owner",
-            f"{name} is not reserved by you; start it from mobpool to control it.",
+            f"{name} is not reserved by you; reserve it in View screen to control it.",
         )
     if not owner.get("is_self"):
         label = str(owner.get("label") or "another session")
@@ -905,8 +906,15 @@ def _record_acquire_event(
     cfg: MobpoolConfig,
     record: ClaimRecord,
     ancestors: tuple[AncestorProcess, ...],
+    *,
+    adopted: bool = False,
 ) -> None:
-    """Append the `acquire` event for a freshly written lease."""
+    """Append the `acquire` event for a freshly written lease.
+
+    A lease taken on an already running device is the same event with
+    ``adopted`` set, so it starts a new lease cycle like any other acquire.
+    """
+    extra: dict[str, Any] = {"adopted": True} if adopted else {}
     append_event(
         cfg,
         EVENT_ACQUIRE,
@@ -918,6 +926,7 @@ def _record_acquire_event(
         expires_at=record.expires_at,
         session=record.session,
         ancestors=[ancestor.to_dict() for ancestor in ancestors],
+        **extra,
     )
 
 
@@ -1217,6 +1226,119 @@ def renew_device(
             "owner": record.owner,
             "ttl_sec": record.ttl_sec,
             "remaining_sec": remaining,
+        },
+    )
+
+
+def adopt_device(
+    cfg: MobpoolConfig,
+    adapters: dict[str, PlatformAdapter],
+    device_or_runtime_id: str,
+    ttl_sec: int | None,
+    owner: str | None,
+    force: bool = False,
+    *,
+    match_workspace: bool = True,
+    self_owners: set[str] | None = None,
+    claim_workspace: str | None = None,
+    process_table: Mapping[int, ProcessRow] | None = None,
+) -> ServiceResult:
+    """Lease a device that is already running and has no owner.
+
+    Nothing is booted, so caps and free memory are not checked.  A device
+    any other session owns is refused outright.  A device whose previous
+    lease was never released and whose recorded processes are still alive
+    is refused unless ``force`` is set: that session may still be using it.
+    """
+    adapter, dev = find_device_by_id(adapters, device_or_runtime_id)
+    if adapter is None or dev is None:
+        return ServiceResult(
+            ok=False, exit_code=2, message=f"Unknown device: {device_or_runtime_id}"
+        )
+    canonical_id = dev.device_id
+    if dev.state != "Booted":
+        return ServiceResult(
+            ok=False,
+            exit_code=1,
+            message=f"{canonical_id} is not running; start it instead.",
+            data={"code": "not_running"},
+        )
+    try:
+        with state_lock(cfg.config_dir):
+            existing = resolve_device_owner(
+                cfg,
+                adapter,
+                canonical_id,
+                check_app=True,
+                match_workspace=match_workspace,
+                self_owners=self_owners,
+            )
+            if existing is not None:
+                if existing.source == "mobpool" and existing.is_self:
+                    return ServiceResult(
+                        ok=True,
+                        exit_code=0,
+                        message=f"{canonical_id} is already reserved by you.",
+                        data={
+                            "device_id": canonical_id,
+                            "owner": existing.label,
+                            "already_reserved": True,
+                        },
+                    )
+                return ServiceResult(
+                    ok=False,
+                    exit_code=1,
+                    message=(
+                        f"BLOCKED: {canonical_id} is in use by {existing.display()}."
+                    ),
+                    data={"code": "owned", "owner": _owner_to_dict(existing)},
+                )
+            if not force:
+                previous = previous_lease_holder(cfg, canonical_id, process_table)
+                own_labels = (
+                    self_owners
+                    if self_owners is not None
+                    else ({cfg.owner_label} if cfg.owner_label else set())
+                )
+                if previous is not None and previous["owner"] not in own_labels:
+                    names = ", ".join(previous["commands"]) or "unknown process"
+                    return ServiceResult(
+                        ok=False,
+                        exit_code=1,
+                        message=(
+                            f"BLOCKED: the reservation of {canonical_id} by "
+                            f"{previous['owner'] or 'another session'} ran out, "
+                            f"but its session still looks alive ({names})."
+                        ),
+                        data={
+                            "code": "previous_holder_alive",
+                            "requires_force": True,
+                            "previous": previous,
+                        },
+                    )
+            ancestors = capture_ancestors(process_table)
+            record = write_claim(
+                cfg,
+                device_id=canonical_id,
+                platform=dev.platform,
+                owner=owner,
+                ttl_sec=ttl_sec,
+                workspace=claim_workspace,
+                ancestors=ancestors,
+            )
+    except LockTimeoutError as exc:
+        return ServiceResult(ok=False, exit_code=1, message=str(exc))
+    _record_acquire_event(cfg, record, ancestors, adopted=True)
+    return ServiceResult(
+        ok=True,
+        exit_code=0,
+        message=f"RESERVED {canonical_id} by {record.owner} (ttl {record.ttl_sec}s)",
+        data={
+            "device_id": canonical_id,
+            "platform": dev.platform,
+            "owner": record.owner,
+            "ttl_sec": record.ttl_sec,
+            "forced": bool(force),
         },
     )
 

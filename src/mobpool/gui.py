@@ -30,6 +30,8 @@ from mobpool.service import (
     ScreenCaptureError,
     ServiceResult,
     acquire_device,
+    adopt_device,
+    find_device_by_id,
     capture_device_screen,
     collect_dashboard_state,
     default_adapters,
@@ -542,6 +544,47 @@ class MobpoolDashboardController:
         )
         return result
 
+    def action_adopt(self, payload: dict[str, Any]) -> ServiceResult:
+        """Reserve an already running, unowned device for this dashboard."""
+        device_id = str(payload.get("device_id") or "").strip()
+        if not device_id:
+            raise ValueError("device_id is required.")
+        force = bool(payload.get("force", False))
+        # A runtime id (emulator-5554) must lock the same key as the device id.
+        _adapter, found = find_device_by_id(self.adapters, device_id)
+        if found is not None:
+            device_id = found.device_id
+
+        with self._jobs_lock:
+            conflict = self._has_conflict_locked((f"device:{device_id}",))
+            if conflict is not None:
+                raise JobConflictError(
+                    f"Another operation is already running: {conflict.label}"
+                )
+
+        result = adopt_device(
+            self.cfg,
+            self.adapters,
+            device_id,
+            ttl_sec=None,
+            owner=self.default_owner,
+            force=force,
+            match_workspace=False,
+            self_owners=self.snapshot_self_owners(),
+            claim_workspace="",
+        )
+        if result.data.get("code") == "previous_holder_alive":
+            # Not a failure yet: the dashboard asks once more, then retries.
+            return result
+        self.record_sync_event(
+            action="adopt",
+            label=f"Reserve {device_id}",
+            platform=str(result.data.get("platform") or ""),
+            device_id=str(result.data.get("device_id") or device_id),
+            result=result,
+        )
+        return result
+
     def action_release(self, payload: dict[str, Any]) -> dict[str, Any]:
         device_id = str(payload.get("device_id") or "").strip()
         if not device_id:
@@ -930,6 +973,24 @@ class _MobpoolRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/renew":
                 result = controller.action_renew(payload)
                 status = HTTPStatus.OK if result.ok else HTTPStatus.BAD_REQUEST
+                self._send_json(
+                    status,
+                    {
+                        "ok": result.ok,
+                        "message": result.message,
+                        "data": result.data,
+                        **({} if result.ok else {"error": result.message}),
+                    },
+                )
+                return
+            if path == "/api/adopt":
+                result = controller.action_adopt(payload)
+                if result.ok:
+                    status = HTTPStatus.OK
+                elif result.data.get("code") in ("owned", "previous_holder_alive"):
+                    status = HTTPStatus.CONFLICT
+                else:
+                    status = HTTPStatus.BAD_REQUEST
                 self._send_json(
                     status,
                     {
