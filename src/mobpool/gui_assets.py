@@ -119,6 +119,23 @@ def render_index_html(csrf_token: str, default_owner: str) -> str:
     </div>
   </div>
 
+  <div id="screen-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="screen-title">
+    <div class="screen-card">
+      <div class="screen-header">
+        <h3 id="screen-title"></h3>
+        <button id="screen-close" class="btn btn-sm" type="button">Close</button>
+      </div>
+      <div class="screen-stage">
+        <img id="screen-image" class="screen-image hidden" alt="Live device screen" />
+        <p id="screen-status" class="screen-status" aria-live="polite"></p>
+      </div>
+      <div class="screen-footer">
+        <span class="screen-hint">View only · refreshes about once a second</span>
+        <button id="screen-refresh" class="btn btn-sm btn-quiet" type="button">Refresh now</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/app.js" defer></script>
 </body>
 </html>
@@ -1048,6 +1065,74 @@ select:focus-visible {
   margin-top: 4px;
 }
 
+.screen-card {
+  max-width: 100%;
+  max-height: 100%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 280px;
+}
+
+.screen-header,
+.screen-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.screen-header h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.screen-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 160px;
+}
+
+/* No object-fit: the element box must equal the drawn image so that
+   click coordinates can map straight onto device pixels later. */
+.screen-image {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: calc(100vh - 170px);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #000000;
+}
+
+.screen-status {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.screen-status.is-error {
+  color: var(--red);
+}
+
+.screen-hint {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
 @media (max-width: 640px) {
   .hero {
     grid-template-columns: 1fr;
@@ -1088,6 +1173,7 @@ APP_JS = r"""
     inFlight: false,
     seenFinishedJobs: new Set(),
     modalConfirmHandler: null,
+    screen: null,
   };
 
   function el(tag, attrs, children) {
@@ -1295,6 +1381,90 @@ APP_JS = r"""
     const backdrop = document.getElementById("modal-backdrop");
     backdrop.classList.add("hidden");
     uiState.modalConfirmHandler = null;
+  }
+
+  const SCREEN_POLL_MS = 1000;
+  const SCREEN_RETRY_MS = 2500;
+
+  function setScreenStatus(message, isError) {
+    const status = document.getElementById("screen-status");
+    status.textContent = message || "";
+    status.className = isError ? "screen-status is-error" : "screen-status";
+  }
+
+  function openScreenViewer(dev) {
+    closeScreenViewer();
+    uiState.openMenuId = null;
+    uiState.screen = { deviceId: dev.device_id, timer: null, objectUrl: null, loading: false };
+    document.getElementById("screen-title").textContent = dev.name;
+    document.getElementById("screen-image").classList.add("hidden");
+    setScreenStatus("Loading screen...", false);
+    document.getElementById("screen-backdrop").classList.remove("hidden");
+    loadScreenFrame();
+  }
+
+  function closeScreenViewer() {
+    const session = uiState.screen;
+    uiState.screen = null;
+    document.getElementById("screen-backdrop").classList.add("hidden");
+    if (!session) return;
+    if (session.timer) window.clearTimeout(session.timer);
+    const img = document.getElementById("screen-image");
+    img.removeAttribute("src");
+    if (session.objectUrl) URL.revokeObjectURL(session.objectUrl);
+  }
+
+  function scheduleScreenFrame(session, delayMs) {
+    if (uiState.screen !== session || document.hidden) return;
+    if (session.timer) window.clearTimeout(session.timer);
+    session.timer = window.setTimeout(loadScreenFrame, delayMs);
+  }
+
+  // The next frame is scheduled only after the previous response settles,
+  // so a slow capture never stacks requests.
+  async function loadScreenFrame() {
+    const session = uiState.screen;
+    if (!session || session.loading) return;
+    if (session.timer) {
+      window.clearTimeout(session.timer);
+      session.timer = null;
+    }
+    session.loading = true;
+    let retryMs = SCREEN_POLL_MS;
+    try {
+      const resp = await fetch("/api/screen?device_id=" + encodeURIComponent(session.deviceId), {
+        method: "GET",
+        cache: "no-store",
+        headers: { "X-Mobpool-Token": CSRF_TOKEN },
+      });
+      if (uiState.screen !== session) return;
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        if (uiState.screen !== session) return;
+        setScreenStatus(data.error || "Request failed (" + resp.status + ")", true);
+        // Busy or a failed capture may recover; other refusals will not.
+        retryMs = resp.status === 429 || resp.status === 502 ? SCREEN_RETRY_MS : 0;
+      } else {
+        const blob = await resp.blob();
+        if (uiState.screen !== session) return;
+        const previousUrl = session.objectUrl;
+        session.objectUrl = URL.createObjectURL(blob);
+        const img = document.getElementById("screen-image");
+        img.onload = () => {
+          if (previousUrl) URL.revokeObjectURL(previousUrl);
+        };
+        img.src = session.objectUrl;
+        img.classList.remove("hidden");
+        setScreenStatus("", false);
+      }
+    } catch (err) {
+      if (uiState.screen !== session) return;
+      setScreenStatus("Cannot reach mobpool: " + err.message, true);
+      retryMs = SCREEN_RETRY_MS;
+    } finally {
+      session.loading = false;
+    }
+    if (retryMs > 0) scheduleScreenFrame(session, retryMs);
   }
 
   async function submitAction(path, payload) {
@@ -1814,6 +1984,18 @@ APP_JS = r"""
         );
       }
 
+      if (!ownedByOther) {
+        actions.unshift(
+          el("button", {
+            type: "button",
+            class: "btn btn-sm btn-quiet",
+            text: "View screen",
+            title: "Show this device's screen here (view only)",
+            onClick: () => openScreenViewer(dev),
+          })
+        );
+      }
+
       const menuItems = [];
       if (!ownedByOther) {
         menuItems.push({
@@ -2237,6 +2419,12 @@ APP_JS = r"""
       if (ev.target.id === "modal-backdrop") closeModal();
     });
 
+    document.getElementById("screen-close").addEventListener("click", closeScreenViewer);
+    document.getElementById("screen-refresh").addEventListener("click", loadScreenFrame);
+    document.getElementById("screen-backdrop").addEventListener("click", (ev) => {
+      if (ev.target.id === "screen-backdrop") closeScreenViewer();
+    });
+
     document.addEventListener("click", () => {
       if (uiState.openMenuId !== null) {
         uiState.openMenuId = null;
@@ -2247,6 +2435,7 @@ APP_JS = r"""
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         closeModal();
+        closeScreenViewer();
         if (uiState.openMenuId !== null) {
           uiState.openMenuId = null;
           renderAll();
@@ -2256,6 +2445,7 @@ APP_JS = r"""
 
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
+        if (uiState.screen) loadScreenFrame();
         fetchState(false).then(scheduleNextPoll);
       } else if (uiState.pollTimer) {
         window.clearTimeout(uiState.pollTimer);

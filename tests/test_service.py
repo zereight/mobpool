@@ -13,7 +13,9 @@ from mobpool.claims import claim_path, read_active_claim, write_claim
 from mobpool.lock import acquire_lock, state_lock
 from mobpool.platforms.base import DeviceInfo
 from mobpool.service import (
+    ScreenCaptureError,
     acquire_device,
+    capture_device_screen,
     collect_dashboard_state,
     init_pools,
     release_device,
@@ -528,6 +530,74 @@ class TestService(unittest.TestCase):
             assert active is not None
             self.assertEqual(active.owner, "agent-b")
             self.assertEqual(active.ttl_sec, 600)
+
+
+class TestScreenCapture(unittest.TestCase):
+    class _Capturing:
+        def __init__(self, result: object = (b"img", "image/png")) -> None:
+            self.result = result
+            self.calls: list[str] = []
+
+        def capture_screenshot(self, device_id: str) -> object:
+            self.calls.append(device_id)
+            if isinstance(self.result, Exception):
+                raise self.result
+            return self.result
+
+    @staticmethod
+    def _row(**overrides: object) -> dict[str, object]:
+        row: dict[str, object] = {
+            "platform": "android",
+            "device_id": "Pixel_9",
+            "target_id": "emulator-5554",
+            "name": "Pixel_9",
+            "state": "Booted",
+            "owner": None,
+        }
+        row.update(overrides)
+        return row
+
+    def _code(self, adapters: dict[str, object], row: dict[str, object]) -> str:
+        with self.assertRaises(ScreenCaptureError) as ctx:
+            capture_device_screen(adapters, row)  # type: ignore[arg-type]
+        return ctx.exception.code
+
+    def test_captures_by_runtime_target_for_unowned_and_self_owned(self) -> None:
+        adapter = self._Capturing()
+        adapters = {"android": adapter}
+        self.assertEqual(
+            capture_device_screen(adapters, self._row()),  # type: ignore[arg-type]
+            (b"img", "image/png"),
+        )
+        capture_device_screen(  # type: ignore[arg-type]
+            adapters, self._row(owner={"is_self": True, "label": "me"})
+        )
+        # adb needs the serial, not the AVD name.
+        self.assertEqual(adapter.calls, ["emulator-5554", "emulator-5554"])
+
+    def test_refuses_foreign_owned_and_stopped_devices_without_capturing(self) -> None:
+        adapter = self._Capturing()
+        adapters = {"android": adapter}
+        self.assertEqual(
+            self._code(adapters, self._row(owner={"is_self": False, "label": "agent-b"})),
+            "not_owner",
+        )
+        self.assertEqual(self._code(adapters, self._row(state="Shutdown")), "not_running")
+        self.assertEqual(adapter.calls, [])
+
+    def test_unsupported_failed_and_empty_captures(self) -> None:
+        self.assertEqual(
+            self._code({"android": FakeAdapter("android", [])}, self._row()), "unsupported"
+        )
+        self.assertEqual(self._code({}, self._row()), "unsupported")
+        self.assertEqual(
+            self._code({"android": self._Capturing(RuntimeError("device offline"))}, self._row()),
+            "failed",
+        )
+        self.assertEqual(
+            self._code({"android": self._Capturing((b"", "image/png"))}, self._row()),
+            "failed",
+        )
 
 
 if __name__ == "__main__":
