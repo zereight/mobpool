@@ -9,13 +9,14 @@ Use `mobpool` before booting or shutting down any iOS simulator or Android emula
 
 ## Golden rules
 
-1. **Never boot directly** with `xcrun simctl boot` or raw `emulator -avd`. Always go through `mobpool acquire --platform ios|android`.
+1. **Never boot directly** with `xcrun simctl boot`, raw `emulator -avd` or `maestro start-device`. Always go through `mobpool acquire --platform ios|android`.
 2. **Always audit first** (`mobpool audit`) to see if you already own a booted device you can reuse.
 3. **Never shut down `[claimed:...]` devices** owned by another session or worktree.
 4. **Renew long sessions** with `mobpool renew <id>` before the TTL expires (default 60m). Run it from the workspace you acquired from; `BLOCKED` means another session holds that lease, so leave it alone.
 5. **Release when done** with `mobpool release <id>` (pass `--keep-apps` if you want installed apps preserved).
-6. **Use Argent for UI interaction** against the `UDID` (iOS) or `emulator-XXXX` serial (Android) returned by `mobpool acquire`.
-7. **Do not shut down a device just because `mobpool stale` calls it a candidate.** The report is a hint for a human; it never releases, shuts down or re-claims anything by itself.
+6. **Use Argent by default** for UI inspection and one-off checks against the `UDID` (iOS) or `emulator-XXXX` serial (Android) returned by `mobpool acquire`.
+7. **Maestro is optional, only for existing or repeatable multi-step flows.** Pass `--device <id>` with exactly one ID you acquired to every `maestro` command that touches a device, and never use `--shards`, `--shard-all` or `--shard-split`. If `maestro` is missing or fails on the device or its OS/API level, switch back to Argent right away; do not install it or retry workarounds.
+8. **Do not shut down a device just because `mobpool stale` calls it a candidate.** The report is a hint for a human; it never releases, shuts down or re-claims anything by itself.
 
 ## Commands
 
@@ -30,4 +31,10 @@ mobpool owners                                 # list all claimed devices
 mobpool stale                                  # read-only report of pool devices whose session died
 mobpool slim <id> [--force]                    # apply slim profile (blocks foreign-owned devices without --force)
 mobpool gui [--port 8765] [--no-open]          # open unified iOS + Android local web dashboard
+```
+
+Optional, for replaying a flow on the one device you acquired:
+
+```bash
+maestro --device <id> test flow.yaml
 ```
