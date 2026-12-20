@@ -26,17 +26,22 @@ from mobpool.gui_assets import APP_JS, STYLES_CSS, render_index_html
 from mobpool.memory import mac_free_memory_pct
 from mobpool.platforms.base import PlatformAdapter
 from mobpool.service import (
+    DeviceInputError,
     ScreenCaptureError,
     ServiceResult,
     acquire_device,
     capture_device_screen,
     collect_dashboard_state,
     default_adapters,
+    ensure_device_controllable,
     ensure_screen_viewable,
     init_pools,
+    normalize_input_event,
+    image_size,
     release_device,
     renew_device,
     resolve_device_owner,
+    send_device_input,
     set_pool_membership,
     slim_device,
 )
@@ -63,6 +68,7 @@ SCREEN_ERROR_STATUS = {
     "unsupported": HTTPStatus.NOT_IMPLEMENTED,
     "busy": HTTPStatus.TOO_MANY_REQUESTS,
     "failed": HTTPStatus.BAD_GATEWAY,
+    "invalid": HTTPStatus.BAD_REQUEST,
 }
 
 
@@ -108,6 +114,9 @@ class _ScreenSlot:
     lock: threading.Lock = field(default_factory=threading.Lock)
     frame: tuple[bytes, str] | None = None
     captured_at: float = 0.0
+    # Pixel size of the last frame the viewer saw; clicks are mapped onto it.
+    size: tuple[int, int] | None = None
+    input_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def validate_bind_host(host: str) -> str:
@@ -239,12 +248,12 @@ class MobpoolDashboardController:
             base["gui_owner"] = self.default_owner
         return base
 
-    def capture_screen(self, device_id: str) -> tuple[bytes, str]:
-        """Return one screen frame of a running device this GUI may view.
+    def _screen_row(self, device_id: str) -> tuple[dict[str, Any], _ScreenSlot]:
+        """Find a device in a recent snapshot and refresh its lease owner.
 
-        The device is looked up in a recent dashboard snapshot, so a polling
-        viewer never re-lists devices per frame. Captures are single-flight
-        per device: concurrent requests wait for and share one frame.
+        The snapshot may be stale, so the lease is re-read from the claim
+        files (no subprocess) on every call: a device another session just
+        leased is hidden, and stops accepting input, on the next request.
         """
         cleaned = device_id.strip()
         if not cleaned:
@@ -269,10 +278,6 @@ class MobpoolDashboardController:
         if row is None:
             raise ScreenCaptureError("not_found", f"Device not found: {cleaned}")
         key = str(row["device_id"])
-        # Checked on every request, before a shared frame can be returned.
-        # The snapshot may be stale, so the lease is re-read from the claim
-        # files (no subprocess): a device another session just leased is
-        # hidden on the very next frame.
         adapter = self.adapters.get(str(row.get("platform") or ""))
         if adapter is not None:
             lease = resolve_device_owner(
@@ -283,11 +288,25 @@ class MobpoolDashboardController:
                 match_workspace=False,
                 self_owners=self.snapshot_self_owners(),
             )
-            if lease is not None and not lease.is_self:
-                row = {**row, "owner": {"is_self": False, "label": lease.label}}
-        ensure_screen_viewable(row)
+            if lease is not None:
+                row = {**row, "owner": {"is_self": lease.is_self, "label": lease.label}}
+            elif isinstance(row.get("owner"), dict) and row["owner"].get("is_self"):
+                # The snapshot's own lease has since expired or been released.
+                row = {**row, "owner": None}
         with self._screen_slots_lock:
             slot = self._screen_slots.setdefault(key, _ScreenSlot())
+        return row, slot
+
+    def capture_screen(self, device_id: str) -> tuple[bytes, str]:
+        """Return one screen frame of a running device this GUI may view.
+
+        The device is looked up in a recent dashboard snapshot, so a polling
+        viewer never re-lists devices per frame. Captures are single-flight
+        per device: concurrent requests wait for and share one frame.
+        """
+        row, slot = self._screen_row(device_id)
+        # Checked on every request, before a shared frame can be returned.
+        ensure_screen_viewable(row)
         if not slot.lock.acquire(timeout=SCREEN_WAIT_TIMEOUT_SEC):
             raise ScreenCaptureError(
                 "busy", "A screen capture for this device is still running."
@@ -302,9 +321,32 @@ class MobpoolDashboardController:
             frame = capture_device_screen(self.adapters, row)
             slot.frame = frame
             slot.captured_at = time.monotonic()
+            slot.size = image_size(frame[0])
             return frame
         finally:
             slot.lock.release()
+
+    def action_input(self, payload: dict[str, Any]) -> None:
+        """Forward a tap, swipe, key or text to a device this GUI leases.
+
+        Positions arrive as 0..1 fractions of the frame the viewer shows and
+        are mapped onto that frame's pixel size. Inputs for one device run
+        one at a time, in arrival order.
+        """
+        row, slot = self._screen_row(str(payload.get("device_id") or ""))
+        ensure_device_controllable(self.adapters, row)
+        if not slot.input_lock.acquire(timeout=SCREEN_WAIT_TIMEOUT_SEC):
+            raise DeviceInputError("busy", "A previous input is still running.")
+        try:
+            size = slot.size
+            if size is None and payload.get("type") in ("tap", "swipe"):
+                raise DeviceInputError(
+                    "unsupported", "Open the device screen before sending touches."
+                )
+            event = normalize_input_event(payload, size or (1, 1))
+            send_device_input(self.adapters, row, event)
+        finally:
+            slot.input_lock.release()
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._jobs_lock:
@@ -909,6 +951,17 @@ class _MobpoolRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/pool":
                 job = controller.action_pool(payload)
                 self._send_json(HTTPStatus.ACCEPTED, {"job": job})
+                return
+            if path == "/api/input":
+                try:
+                    controller.action_input(payload)
+                except (DeviceInputError, ScreenCaptureError) as exc:
+                    self._send_json(
+                        SCREEN_ERROR_STATUS.get(exc.code, HTTPStatus.BAD_GATEWAY),
+                        {"error": str(exc), "code": exc.code},
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True})
                 return
             if path == "/api/init":
                 job = controller.action_init(payload)

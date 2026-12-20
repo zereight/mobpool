@@ -18,6 +18,59 @@ _ADB_DEVICE_RE = re.compile(r"^(emulator-\d+)\s+(\S+)")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
+INPUT_KEYCODES: dict[str, str] = {
+    "back": "KEYCODE_BACK",
+    "home": "KEYCODE_HOME",
+    "recents": "KEYCODE_APP_SWITCH",
+    "enter": "KEYCODE_ENTER",
+    "delete": "KEYCODE_DEL",
+}
+
+
+def quote_for_device_shell(value: str) -> str:
+    """Single-quote `value` for the device's `sh`, which re-parses adb args."""
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def build_input_commands(event: dict[str, object]) -> list[str]:
+    """Translate one validated input event into `adb shell` command lines.
+
+    Numbers are forced through int(), keys come from a fixed table, and
+    text is single-quoted, so nothing from the event reaches the device
+    shell unquoted.
+    """
+    kind = event.get("type")
+    if kind == "tap":
+        return [f"input tap {int(event['x'])} {int(event['y'])}"]  # type: ignore[call-overload]
+    if kind == "swipe":
+        return [
+            "input swipe "
+            + " ".join(
+                str(int(event[name]))  # type: ignore[call-overload]
+                for name in ("x", "y", "x2", "y2", "duration_ms")
+            )
+        ]
+    if kind == "key":
+        keycode = INPUT_KEYCODES.get(str(event.get("key")))
+        if keycode is None:
+            raise ValueError(f"Unsupported key: {event.get('key')}")
+        return [f"input keyevent {keycode}"]
+    if kind == "text":
+        text = str(event.get("text") or "")
+        if not text or any(not (" " <= ch <= "~") for ch in text):
+            raise ValueError("Only printable ASCII text can be typed.")
+        # `input text` turns "%s" into a space. Spaces are sent that way, and
+        # a literal "%s" is split across two commands so it stays literal.
+        commands: list[str] = []
+        for piece in text.replace("%s", "%\x00s").split("\x00"):
+            if piece:
+                commands.append(
+                    "input text " + quote_for_device_shell(piece.replace(" ", "%s"))
+                )
+        return commands
+    raise ValueError(f"Unsupported input type: {kind}")
+
+
 def find_android_tool(name: str, subdirs: tuple[str, ...]) -> str | None:
     direct = find_tool(name)
     if direct:
@@ -286,6 +339,29 @@ class AndroidAdapter:
             detail = proc.stderr.decode("utf-8", "replace").strip()
             raise RuntimeError(detail or f"adb screencap failed for {device_id}")
         return proc.stdout, "image/png"
+
+    def send_input(
+        self, device_id: str, event: dict[str, object], timeout_sec: float = 5.0
+    ) -> None:
+        """Forward one validated input event to a running emulator.
+
+        `device_id` is the adb serial. Coordinates are device pixels in the
+        current orientation, the same space `screencap` frames use.
+        """
+        if not self.adb:
+            raise RuntimeError("Android SDK adb not found")
+        if event.get("type") == "swipe":
+            # A swipe runs for its whole duration before adb returns.
+            timeout_sec = max(timeout_sec, int(event["duration_ms"]) / 1000.0 + 3.0)  # type: ignore[call-overload]
+        for command in build_input_commands(event):
+            proc = subprocess.run(
+                [self.adb, "-s", device_id, "shell", command],
+                capture_output=True,
+                timeout=timeout_sec,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
+                raise RuntimeError(detail or f"adb input failed for {device_id}")
 
     def prepare_pool_device(self, device_id: str) -> None:
         if self.avdslim:

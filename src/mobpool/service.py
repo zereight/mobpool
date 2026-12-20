@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import os
+import struct
 import subprocess
 import time
 from typing import Any, Callable
@@ -178,6 +179,195 @@ def capture_device_screen(
     return bytes(result[0]), str(result[1])
 
 
+class DeviceInputError(RuntimeError):
+    """Input refused or failed; `code` names the reason."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+INPUT_KEYS = frozenset({"back", "home", "recents", "enter", "delete"})
+INPUT_TEXT_MAX_CHARS = 500
+
+
+def png_size(data: bytes) -> tuple[int, int] | None:
+    """Width and height from a PNG's IHDR chunk, or None if not a PNG."""
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        return None
+    width, height = struct.unpack(">II", data[16:24])
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
+def jpeg_size(data: bytes) -> tuple[int, int] | None:
+    """Width and height from a JPEG's frame header, or None if not a JPEG.
+
+    Walks the marker segments by their declared length, so a thumbnail
+    embedded in EXIF/APPn data is never mistaken for the image itself.
+    """
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return None
+    pos = 2
+    end = len(data)
+    while pos + 4 <= end:
+        if data[pos] != 0xFF:
+            return None
+        marker = data[pos + 1]
+        if marker == 0xFF:  # fill byte
+            pos += 1
+            continue
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:  # no payload
+            pos += 2
+            continue
+        if marker in (0xD9, 0xDA):  # end of image / start of scan: no frame header
+            return None
+        length = struct.unpack(">H", data[pos + 2 : pos + 4])[0]
+        if length < 2:
+            return None
+        # SOF0..SOF15, except DHT (C4), JPG (C8) and DAC (CC).
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if length < 7 or pos + 9 > end:
+                return None
+            height, width = struct.unpack(">HH", data[pos + 5 : pos + 9])
+            if width <= 0 or height <= 0:
+                return None
+            return width, height
+        pos += 2 + length
+    return None
+
+
+def image_size(data: bytes) -> tuple[int, int] | None:
+    """Pixel size of a PNG or JPEG screen frame."""
+    return png_size(data) or jpeg_size(data)
+
+
+def adapter_input_capability(
+    adapter: PlatformAdapter | None,
+) -> tuple[bool, str, list[str]]:
+    """Whether the viewer can control this platform, why not, and which keys."""
+    if not callable(getattr(adapter, "send_input", None)):
+        return False, "Controlling this platform from mobpool is not supported yet.", []
+    ok, note = True, "ok"
+    cap_fn = getattr(adapter, "input_capability", None)
+    if callable(cap_fn):
+        try:
+            result = cap_fn()
+            ok, note = bool(result[0]), str(result[1])
+        except Exception as exc:
+            ok, note = False, str(exc)
+    keys = getattr(adapter, "input_keys", INPUT_KEYS)
+    return ok, note, (sorted(str(k) for k in keys if k in INPUT_KEYS) if ok else [])
+
+
+def _fraction(payload: dict[str, Any], name: str) -> float:
+    value = payload.get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DeviceInputError("invalid", f"{name} must be a number between 0 and 1.")
+    number = float(value)
+    if not (0.0 <= number <= 1.0):  # also rejects NaN
+        raise DeviceInputError("invalid", f"{name} must be a number between 0 and 1.")
+    return number
+
+
+def normalize_input_event(
+    payload: dict[str, Any], frame_size: tuple[int, int]
+) -> dict[str, Any]:
+    """Validate a GUI input payload and map 0..1 positions to device pixels."""
+    width, height = frame_size
+
+    def _px(name: str, extent: int) -> int:
+        return min(extent - 1, int(_fraction(payload, name) * extent))
+
+    kind = payload.get("type")
+    if kind == "tap":
+        return {"type": "tap", "x": _px("x", width), "y": _px("y", height)}
+    if kind == "swipe":
+        duration = payload.get("duration_ms", 300)
+        if isinstance(duration, bool) or not isinstance(duration, int):
+            raise DeviceInputError("invalid", "duration_ms must be an integer.")
+        return {
+            "type": "swipe",
+            "x": _px("x", width),
+            "y": _px("y", height),
+            "x2": _px("x2", width),
+            "y2": _px("y2", height),
+            "duration_ms": max(50, min(5000, duration)),
+        }
+    if kind == "key":
+        key = payload.get("key")
+        if key not in INPUT_KEYS:
+            raise DeviceInputError("invalid", f"Unsupported key: {key}")
+        return {"type": "key", "key": key}
+    if kind == "text":
+        text = payload.get("text")
+        if not isinstance(text, str) or not text:
+            raise DeviceInputError("invalid", "text is required.")
+        if len(text) > INPUT_TEXT_MAX_CHARS:
+            raise DeviceInputError(
+                "invalid", f"text is limited to {INPUT_TEXT_MAX_CHARS} characters."
+            )
+        if any(not (" " <= ch <= "~") for ch in text):
+            raise DeviceInputError(
+                "invalid",
+                "Only printable ASCII text can be typed (no Korean, emoji or line breaks).",
+            )
+        return {"type": "text", "text": text}
+    raise DeviceInputError("invalid", "type must be tap, swipe, key or text.")
+
+
+def ensure_device_controllable(
+    adapters: dict[str, PlatformAdapter], row: dict[str, Any]
+) -> Callable[[str, dict[str, Any]], None]:
+    """Return the adapter's input function, or refuse.
+
+    Stricter than viewing: the device must be running and leased by this
+    session. Unowned devices stay view-only.
+    """
+    name = str(row.get("name") or row.get("device_id") or "device")
+    if row.get("state") != "Booted":
+        raise DeviceInputError("not_running", f"{name} is not running.")
+    owner = row.get("owner")
+    if not isinstance(owner, dict):
+        raise DeviceInputError(
+            "not_owner",
+            f"{name} is not reserved by you; start it from mobpool to control it.",
+        )
+    if not owner.get("is_self"):
+        label = str(owner.get("label") or "another session")
+        raise DeviceInputError("not_owner", f"{name} is in use by {label}.")
+    adapter = adapters.get(str(row.get("platform") or ""))
+    can_input, note, _keys = adapter_input_capability(adapter)
+    if not can_input:
+        raise DeviceInputError("unsupported", f"Cannot control {name}: {note}")
+    return getattr(adapter, "send_input")
+
+
+def send_device_input(
+    adapters: dict[str, PlatformAdapter],
+    row: dict[str, Any],
+    event: dict[str, Any],
+) -> None:
+    """Forward one normalized input event to a device this session leases."""
+    input_fn = ensure_device_controllable(adapters, row)
+    name = str(row.get("name") or row.get("device_id") or "device")
+    target_id = str(row.get("target_id") or row.get("device_id") or "")
+    if event.get("type") == "key":
+        adapter = adapters.get(str(row.get("platform") or ""))
+        keys = adapter_input_capability(adapter)[2]
+        if event.get("key") not in keys:
+            raise DeviceInputError(
+                "invalid", f"{name} has no {event.get('key')} key."
+            )
+    try:
+        input_fn(target_id, event)
+    except subprocess.TimeoutExpired as exc:
+        raise DeviceInputError("failed", f"Input timed out for {name}.") from exc
+    except Exception as exc:
+        raise DeviceInputError("failed", f"Input failed for {name}: {exc}") from exc
+
+
 def _owner_to_dict(owner: OwnerInfo | None) -> dict[str, Any] | None:
     if owner is None:
         return None
@@ -282,6 +472,7 @@ def collect_dashboard_state(
         adapter = adapters[plat]
         ok, reason = adapter.is_available()
         can_slim, slim_note = adapter_slim_capability(adapter)
+        can_input, input_note, input_keys = adapter_input_capability(adapter)
         pool_list = pools.get(plat, [])
         pool_set = set(pool_list)
         if not ok:
@@ -295,6 +486,9 @@ def collect_dashboard_state(
                     "pool_count": len(pool_list),
                     "can_slim": False,
                     "slim_note": reason,
+                    "can_input": False,
+                    "input_note": reason,
+                    "input_keys": [],
                 },
                 [],
             )
@@ -350,6 +544,9 @@ def collect_dashboard_state(
                     "shutdown_hint": adapter.shutdown_hint(dev),
                     "can_slim": can_slim,
                     "slim_note": slim_note,
+                    "can_input": can_input,
+                    "input_note": input_note,
+                    "input_keys": input_keys,
                 }
             )
 
@@ -362,6 +559,9 @@ def collect_dashboard_state(
             "pool_count": len(pool_list),
             "can_slim": can_slim,
             "slim_note": slim_note,
+            "can_input": can_input,
+            "input_note": input_note,
+            "input_keys": input_keys,
         }
         return meta, rows
 

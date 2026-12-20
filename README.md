@@ -126,7 +126,7 @@ When multiple AI coding agents (Claude Code, Codex, Cursor, OpenMyBot, etc.) run
 
 ## Why `mobpool`?
 
-`mobpool` owns **device lifecycle** (pool selection, concurrency caps, host memory floor, atomic boot locks, TTL leases, and slim booting) and hands off **UI interaction** to your driver of choice (such as Argent, Maestro, Appium, `simctl`, or `adb`). The CLI that agents use stays lifecycle-only; the dashboard additionally gives humans a view-only look at a running device's screen.
+`mobpool` owns **device lifecycle** (pool selection, concurrency caps, host memory floor, atomic boot locks, TTL leases, and slim booting) and hands off **UI interaction** to your driver of choice (such as Argent, Maestro, Appium, `simctl`, or `adb`). The CLI that agents use stays lifecycle-only; the dashboard additionally lets humans see a running device's screen and, for Android emulators they reserved, click, drag, and type on it.
 
 - **One CLI for iOS + Android** — Same `init`, `audit`, `preflight`, `acquire`, `renew`, `release`, `owners`, and `slim` workflow across both platforms.
 - **Unified Local Web GUI (`mobpool gui`)** — Manage iOS simulators and Android emulators together in one browser dashboard (`127.0.0.1` loopback-only, CSRF/Origin/CSP protected, zero external dependencies).
@@ -223,6 +223,7 @@ sequenceDiagram
 | **Host Guard** | **macOS `memory_pressure`** | Built-in (macOS) | Checks free memory % before booting (gracefully skipped if unavailable) |
 | **iOS** | **Xcode Command Line Tools** (`xcrun simctl`, `plutil`) | Required for iOS | Lists, inspects, cleans apps, resets keychain on iOS simulators |
 | **iOS** | **[`simslim`](https://github.com/mobai-app/simslim)** | Required for iOS | Boots simulators in slim mode, disables background daemons, reports RAM/CPU (`brew install mobai-app/tap/simslim`) |
+| **iOS** | **[AXe](https://github.com/cameroncooke/AXe)** (`axe`) | Optional | Lets the dashboard's screen viewer forward clicks, drags, keys and text to iOS simulators you reserved; without it they stay view-only (`brew install cameroncooke/axe/axe`) |
 | **Android** | **Android SDK `platform-tools`** (`adb`) | Required for Android | Maps AVDs to `emulator-XXXX` serials, waits for boot, cleans apps, shuts down |
 | **Android** | **Android SDK `emulator`** + ≥1 AVD | Required for Android | Lists AVDs and boots emulators (`$ANDROID_HOME/emulator/emulator`) |
 | **Android** | **`avdslim`** | Optional | Applies AVD slim profile; if absent, `mobpool` falls back to lightweight boot flags (`-no-audio -no-boot-anim -gpu host -no-snapshot-save`) |
@@ -268,7 +269,7 @@ Press `Ctrl+C` in the terminal to stop the local server.
 ### Dashboard Workflow
 
 - **At-a-glance status & one-click start**: The top bar shows running slots and macOS free RAM (`0 / 2 running · 64% RAM free`) and auto-refreshes every 8 seconds while the tab is visible. Click **Start iOS** or **Start Android** to boot the next available slim device from your **Quick-start** list.
-- **Running**: Always pinned at the top with plain status (`Yours · 52m left`, `In use by <owner>`, or `Started outside mobpool`), RAM usage, one-click ID copy, **View screen** (a view-only live look at the device, refreshed about once a second; hidden for devices another session is using), **+1h** (adds one hour to your reservation), **Stop & clean** (or **Force stop** with confirmation if used by another session), and a `⋯` menu for **Stop (keep apps)**, **Optimize RAM (Slim)**, or pinning.
+- **Running**: Always pinned at the top with plain status (`Yours · 52m left`, `In use by <owner>`, or `Started outside mobpool`), RAM usage, one-click ID copy, **View screen** (a live look at the device, refreshed about once a second; hidden for devices another session is using. On a device you started from mobpool you can also click, drag, type ASCII text, and press keys: Back / Home / Recents / Delete / Enter on Android emulators, Home / Delete / Enter on iOS simulators. iOS control needs the optional `axe` CLI and types US key positions, so keep the simulator keyboard on English; iOS may auto-replace quotes and dashes. Devices started outside mobpool, and iOS simulators without `axe`, are view-only), **+1h** (adds one hour to your reservation), **Stop & clean** (or **Force stop** with confirmation if used by another session), and a `⋯` menu for **Stop (keep apps)**, **Optimize RAM (Slim)**, or pinning.
 - **Quick-start**: Lists your pinned pool devices with simple `All / iOS / Android` tabs and a single **Start** button per device (disabled when another session owns the device or when caps/memory limits are reached). When no pool is configured yet, click **Auto-pick best devices**.
 - **Other installed devices**: Collapsed by default so unused simulators stay out of the way. Expand or type in **Search devices...** to **Start** any installed device directly (with slim setup applied automatically) or **Pin** it to Quick-start.
 - **No settings screen**: Devices you start are labeled `mobpool-gui` (or your configured owner) and reserved for the configured default TTL. **Recent activity** appears at the bottom only after you run an action.
@@ -276,7 +277,7 @@ Press `Ctrl+C` in the terminal to stop the local server.
 ### Guardrails & Localhost Security
 
 - **Same guardrails as the CLI**: Every action goes through the shared `service.py` layer, enforcing atomic boot locks, concurrency caps, the macOS free-memory floor, and ownership checks. Foreign-owned devices (whether running or shut down) cannot be pinned or slimmed without explicit confirmation, and pinning an already-booted device never triggers a forced reboot.
-- **Loopback-only & CSRF-protected**: Refuses non-loopback `--host` values, sends a strict CSP header, and validates `Host`, `Origin`, `Sec-Fetch-Site`, and a per-session `X-Mobpool-Token` header on every mutating request. Screen frames (`GET /api/screen`) require the same per-session token, are refused for devices leased by another session, and run at most one capture per device at a time without taking the boot lock.
+- **Loopback-only & CSRF-protected**: Refuses non-loopback `--host` values, sends a strict CSP header, and validates `Host`, `Origin`, `Sec-Fetch-Site`, and a per-session `X-Mobpool-Token` header on every mutating request. Screen frames (`GET /api/screen`) require the same per-session token, are refused for devices leased by another session, and run at most one capture per device at a time without taking the boot lock. Input (`POST /api/input`) goes through the full mutating-request checks and is accepted only for a running device this dashboard currently leases; text is limited to printable ASCII, is quoted before it reaches `adb shell` on Android, and is passed to `axe` on standard input (never as an argument) on iOS.
 
 ### macOS App (`Mobpool.app`, optional)
 

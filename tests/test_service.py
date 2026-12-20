@@ -13,13 +13,20 @@ from mobpool.claims import claim_path, read_active_claim, write_claim
 from mobpool.lock import acquire_lock, state_lock
 from mobpool.platforms.base import DeviceInfo
 from mobpool.service import (
+    DeviceInputError,
     ScreenCaptureError,
     acquire_device,
     capture_device_screen,
     collect_dashboard_state,
     init_pools,
+    normalize_input_event,
+    jpeg_size,
+    image_size,
+    adapter_input_capability,
+    png_size,
     release_device,
     renew_device,
+    send_device_input,
     set_pool_membership,
     slim_device,
 )
@@ -598,6 +605,181 @@ class TestScreenCapture(unittest.TestCase):
             self._code({"android": self._Capturing((b"", "image/png"))}, self._row()),
             "failed",
         )
+
+
+class TestDeviceInput(unittest.TestCase):
+    SIZE = (1080, 2400)
+
+    class _Controllable:
+        def __init__(self, error: Exception | None = None) -> None:
+            self.error = error
+            self.calls: list[tuple[str, dict[str, object]]] = []
+
+        def send_input(self, device_id: str, event: dict[str, object]) -> None:
+            self.calls.append((device_id, event))
+            if self.error is not None:
+                raise self.error
+
+    @staticmethod
+    def _row(**overrides: object) -> dict[str, object]:
+        row: dict[str, object] = {
+            "platform": "android",
+            "device_id": "Pixel_9",
+            "target_id": "emulator-5554",
+            "name": "Pixel_9",
+            "state": "Booted",
+            "owner": {"is_self": True, "label": "me"},
+        }
+        row.update(overrides)
+        return row
+
+    def test_png_size_reads_ihdr(self) -> None:
+        header = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR"
+        self.assertEqual(
+            png_size(header + (1080).to_bytes(4, "big") + (2400).to_bytes(4, "big") + b"rest"),
+            (1080, 2400),
+        )
+        self.assertIsNone(png_size(b"\xff\xd8jpeg-not-png-data-000000000000"))
+        self.assertIsNone(png_size(header))
+        self.assertIsNone(png_size(header + b"\x00" * 8))
+
+    def test_positions_map_from_fractions_to_frame_pixels(self) -> None:
+        self.assertEqual(
+            normalize_input_event({"type": "tap", "x": 0.5, "y": 0.5}, self.SIZE),
+            {"type": "tap", "x": 540, "y": 1200},
+        )
+        # The far edge stays inside the frame; a landscape frame swaps the axes.
+        self.assertEqual(
+            normalize_input_event({"type": "tap", "x": 1, "y": 1}, self.SIZE),
+            {"type": "tap", "x": 1079, "y": 2399},
+        )
+        self.assertEqual(
+            normalize_input_event({"type": "tap", "x": 1, "y": 1}, (2400, 1080)),
+            {"type": "tap", "x": 2399, "y": 1079},
+        )
+        self.assertEqual(
+            normalize_input_event(
+                {"type": "swipe", "x": 0.5, "y": 0.75, "x2": 0.5, "y2": 0.25, "duration_ms": 99999},
+                self.SIZE,
+            ),
+            {"type": "swipe", "x": 540, "y": 1800, "x2": 540, "y2": 600, "duration_ms": 5000},
+        )
+        self.assertEqual(
+            normalize_input_event({"type": "key", "key": "home"}, self.SIZE),
+            {"type": "key", "key": "home"},
+        )
+        self.assertEqual(
+            normalize_input_event({"type": "text", "text": "a b"}, self.SIZE),
+            {"type": "text", "text": "a b"},
+        )
+
+    def test_invalid_events_are_rejected(self) -> None:
+        bad_events: list[dict[str, object]] = [
+            {"type": "tap", "x": 1.2, "y": 0.5},
+            {"type": "tap", "x": -0.1, "y": 0.5},
+            {"type": "tap", "x": float("nan"), "y": 0.5},
+            {"type": "tap", "x": "0.5", "y": 0.5},
+            {"type": "tap", "x": True, "y": 0.5},
+            {"type": "tap", "x": 0.5},
+            {"type": "swipe", "x": 0.1, "y": 0.1, "x2": 0.2, "y2": 0.2, "duration_ms": "300"},
+            {"type": "key", "key": "power"},
+            {"type": "text", "text": ""},
+            {"type": "text", "text": "한글"},
+            {"type": "text", "text": "a\nb"},
+            {"type": "text", "text": "x" * 501},
+            {"type": "text", "text": 5},
+            {"type": "shell", "command": "reboot"},
+            {},
+        ]
+        for event in bad_events:
+            with self.assertRaises(DeviceInputError, msg=str(event)) as ctx:
+                normalize_input_event(event, self.SIZE)
+            self.assertEqual(ctx.exception.code, "invalid")
+
+    def _code(self, adapters: dict[str, object], row: dict[str, object]) -> str:
+        with self.assertRaises(DeviceInputError) as ctx:
+            send_device_input(adapters, row, {"type": "key", "key": "home"})  # type: ignore[arg-type]
+        return ctx.exception.code
+
+    def test_input_needs_own_lease_running_device_and_platform_support(self) -> None:
+        adapter = self._Controllable()
+        adapters = {"android": adapter}
+        send_device_input(adapters, self._row(), {"type": "key", "key": "home"})  # type: ignore[arg-type]
+        self.assertEqual(adapter.calls, [("emulator-5554", {"type": "key", "key": "home"})])
+
+        # Unowned devices can be viewed but never controlled.
+        self.assertEqual(self._code(adapters, self._row(owner=None)), "not_owner")
+        self.assertEqual(
+            self._code(adapters, self._row(owner={"is_self": False, "label": "agent-b"})),
+            "not_owner",
+        )
+        self.assertEqual(self._code(adapters, self._row(state="Shutdown")), "not_running")
+        self.assertEqual(len(adapter.calls), 1)
+
+        self.assertEqual(
+            self._code({"android": FakeAdapter("android", [])}, self._row()), "unsupported"
+        )
+        self.assertEqual(
+            self._code({"android": self._Controllable(RuntimeError("offline"))}, self._row()),
+            "failed",
+        )
+
+    def test_adapter_errors_keep_their_own_status_code(self) -> None:
+        class _NoAxe(self._Controllable):  # type: ignore[name-defined,misc]
+            input_keys = frozenset({"home", "enter", "delete"})
+
+            def input_capability(self) -> tuple[bool, str]:
+                return False, "install AXe"
+
+        class _IOSLike(self._Controllable):  # type: ignore[name-defined,misc]
+            input_keys = frozenset({"home", "enter", "delete"})
+
+        # Missing tool is "unsupported" (501), not a generic failure (502).
+        missing = _NoAxe()
+        with self.assertRaises(DeviceInputError) as ctx:
+            send_device_input({"android": missing}, self._row(), {"type": "key", "key": "home"})  # type: ignore[dict-item]
+        self.assertEqual(ctx.exception.code, "unsupported")
+        self.assertIn("install AXe", str(ctx.exception))
+        self.assertEqual(adapter_input_capability(missing), (False, "install AXe", []))  # type: ignore[arg-type]
+
+        # A key the platform lacks is "invalid" (400) and never reaches the adapter.
+        ios_like = _IOSLike()
+        for key in ("back", "recents"):
+            with self.assertRaises(DeviceInputError) as ctx:
+                send_device_input({"android": ios_like}, self._row(), {"type": "key", "key": key})  # type: ignore[dict-item]
+            self.assertEqual(ctx.exception.code, "invalid")
+        self.assertEqual(ios_like.calls, [])
+        send_device_input({"android": ios_like}, self._row(), {"type": "key", "key": "delete"})  # type: ignore[dict-item]
+        self.assertEqual(len(ios_like.calls), 1)
+        self.assertEqual(
+            adapter_input_capability(ios_like),  # type: ignore[arg-type]
+            (True, "ok", ["delete", "enter", "home"]),
+        )
+        self.assertEqual(adapter_input_capability(None)[0], False)
+
+    def test_jpeg_size_skips_embedded_thumbnails(self) -> None:
+        def seg(marker: int, payload: bytes) -> bytes:
+            return bytes([0xFF, marker]) + (len(payload) + 2).to_bytes(2, "big") + payload
+
+        def sof(marker: int, width: int, height: int) -> bytes:
+            return seg(marker, b"\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big") + b"\x03")
+
+        # EXIF payload carrying a whole thumbnail JPEG with its own SOF0.
+        thumb = b"\xff\xd8" + sof(0xC0, 160, 120) + b"\xff\xd9"
+        soi = b"\xff\xd8"
+        baseline = soi + seg(0xE0, b"JFIF\x00") + seg(0xE1, b"Exif\x00\x00" + thumb) + sof(0xC0, 1206, 2622)
+        self.assertEqual(jpeg_size(baseline), (1206, 2622))
+        progressive = soi + seg(0xC4, b"\x00" * 20) + sof(0xC2, 2622, 1206) + b"tail"
+        self.assertEqual(jpeg_size(progressive), (2622, 1206))
+        self.assertEqual(image_size(baseline), (1206, 2622))
+
+        self.assertIsNone(jpeg_size(b""))
+        self.assertIsNone(jpeg_size(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20))
+        self.assertIsNone(jpeg_size(soi + seg(0xE0, b"JFIF\x00")))  # no frame header
+        self.assertIsNone(jpeg_size(soi + b"\xff\xc0\x00\x11\x08"))  # truncated
+        self.assertIsNone(jpeg_size(soi + b"\xff\xe1\xff\xff" + sof(0xC0, 10, 10)))  # length overruns
+        self.assertIsNone(jpeg_size(soi + b"garbage-without-markers"))
+        self.assertIsNone(jpeg_size(soi + sof(0xC0, 0, 10)))
 
 
 if __name__ == "__main__":
