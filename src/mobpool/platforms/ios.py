@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 
 from mobpool.config import MobpoolConfig
 from mobpool.platforms.base import DeviceInfo, find_tool
@@ -191,6 +193,36 @@ class IOSAdapter:
         if not isinstance(devs_map, dict):
             return []
         return select_ios_pool_candidates(devs_map, count=count, owned_ids=owned_ids)
+
+    def capture_screenshot(
+        self, device_id: str, timeout_sec: float = 5.0
+    ) -> tuple[bytes, str]:
+        """Return one JPEG frame of a booted simulator's screen.
+
+        simctl documents "-" as stdout, but some Xcode versions (seen on
+        27.2) write a file literally named "-" instead, so the frame goes
+        through a private temporary file.
+        """
+        with tempfile.TemporaryDirectory(prefix="mobpool-screen-") as tmp:
+            out_path = Path(tmp) / "frame.jpg"
+            proc = subprocess.run(
+                [
+                    "xcrun",
+                    "simctl",
+                    "io",
+                    device_id,
+                    "screenshot",
+                    "--type=jpeg",
+                    str(out_path),
+                ],
+                capture_output=True,
+                timeout=timeout_sec,
+            )
+            data = out_path.read_bytes() if out_path.is_file() else b""
+        if proc.returncode != 0 or not data:
+            detail = proc.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(detail or f"simctl screenshot failed for {device_id}")
+        return data, "image/jpeg"
 
     def prepare_pool_device(self, device_id: str) -> None:
         subprocess.run(

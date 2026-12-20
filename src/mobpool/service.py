@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import os
+import subprocess
 import time
 from typing import Any, Callable
 
@@ -116,6 +117,65 @@ def find_device_by_id(
             if device_or_runtime_id in (dev.device_id, dev.runtime_id):
                 return adapter, dev
     return None, None
+
+
+class ScreenCaptureError(RuntimeError):
+    """Screen capture refused or failed; `code` names the reason."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def ensure_screen_viewable(row: dict[str, Any]) -> None:
+    """Refuse devices that are not running or belong to another session."""
+    name = str(row.get("name") or row.get("device_id") or "device")
+    if row.get("state") != "Booted":
+        raise ScreenCaptureError("not_running", f"{name} is not running.")
+    owner = row.get("owner")
+    if isinstance(owner, dict) and not owner.get("is_self"):
+        label = str(owner.get("label") or "another session")
+        raise ScreenCaptureError(
+            "not_owner", f"{name} is in use by {label}; its screen is hidden."
+        )
+
+
+def capture_device_screen(
+    adapters: dict[str, PlatformAdapter],
+    row: dict[str, Any],
+) -> tuple[bytes, str]:
+    """Capture one frame of the device described by a dashboard state row.
+
+    Read-only: takes no boot or state lock. Devices owned by another
+    session are refused so their screen contents stay private.
+    """
+    ensure_screen_viewable(row)
+    name = str(row.get("name") or row.get("device_id") or "device")
+    adapter = adapters.get(str(row.get("platform") or ""))
+    capture_fn = getattr(adapter, "capture_screenshot", None)
+    if not callable(capture_fn):
+        raise ScreenCaptureError(
+            "unsupported", "Screen capture is not supported for this platform."
+        )
+    target_id = str(row.get("target_id") or row.get("device_id") or "")
+    try:
+        result = capture_fn(target_id)
+    except subprocess.TimeoutExpired as exc:
+        raise ScreenCaptureError(
+            "failed", f"Screen capture timed out for {name}."
+        ) from exc
+    except Exception as exc:
+        raise ScreenCaptureError(
+            "failed", f"Screen capture failed for {name}: {exc}"
+        ) from exc
+    if (
+        not isinstance(result, tuple)
+        or len(result) != 2
+        or not isinstance(result[0], (bytes, bytearray))
+        or not result[0]
+    ):
+        raise ScreenCaptureError("failed", f"Screen capture returned no image for {name}.")
+    return bytes(result[0]), str(result[1])
 
 
 def _owner_to_dict(owner: OwnerInfo | None) -> dict[str, Any] | None:

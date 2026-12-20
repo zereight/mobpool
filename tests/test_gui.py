@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -16,6 +17,8 @@ from unittest.mock import patch
 
 from mobpool.claims import claim_path, write_claim
 from mobpool.gui import (
+    CSP_HEADER,
+    SCREEN_FRAME_TTL_SEC,
     GUI_WATCH_STDIN_ENV,
     _watch_stdin_until_eof,
     create_gui_server,
@@ -48,6 +51,26 @@ class CountingAdapter(FakeAdapter):
     def list_available(self) -> list[DeviceInfo]:
         self.list_calls += 1
         return super().list_available()
+
+
+class ScreenAdapter(FakeAdapter):
+    """FakeAdapter that can capture a (fake) screen frame."""
+
+    def __init__(self, platform: str, devices: list[DeviceInfo]) -> None:
+        super().__init__(platform, devices)
+        self.capture_calls: list[str] = []
+        self.gate: threading.Event | None = None
+        self.started = threading.Event()
+        self.error: Exception | None = None
+
+    def capture_screenshot(self, device_id: str) -> tuple[bytes, str]:
+        self.capture_calls.append(device_id)
+        self.started.set()
+        if self.gate is not None:
+            self.gate.wait(timeout=5.0)
+        if self.error is not None:
+            raise self.error
+        return b"\xff\xd8frame-%d" % len(self.capture_calls), "image/jpeg"
 
 
 def _request(
@@ -590,6 +613,216 @@ class TestGUI(unittest.TestCase):
             stdin_stream.close()
             self.assertFalse(thread.is_alive())
             self.assertEqual(result.get("rc"), 0)
+
+    def _screen_server(self, tmp: str, ios, android=None):  # type: ignore[no-untyped-def]
+        cfg = make_cfg(Path(tmp), owner_label="gui-test")
+        server = create_gui_server(
+            cfg,
+            adapters={"ios": ios, "android": android or FakeAdapter("android", [])},
+            free_pct_fn=lambda: 70,
+            port=0,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return cfg, server
+
+    def test_screen_viewer_assets_and_csp(self) -> None:
+        self.assertIn("blob:", CSP_HEADER.split("img-src", 1)[1].split(";", 1)[0])
+        html_text = render_index_html("token", "mobpool-gui")
+        for needed in ('id="screen-backdrop"', 'id="screen-image"', 'id="screen-status"'):
+            self.assertIn(needed, html_text)
+        self.assertIn("/api/screen?device_id=", APP_JS)
+        start = APP_JS.index("async function loadScreenFrame")
+        end = APP_JS.index("async function submitAction", start)
+        load_frame = APP_JS[start:end]
+        # The frame request carries the token, and polling is chained after
+        # each response instead of running on a fixed interval.
+        self.assertIn('"X-Mobpool-Token": CSRF_TOKEN', load_frame)
+        self.assertIn("URL.revokeObjectURL", load_frame)
+        self.assertNotIn("setInterval", APP_JS)
+        # The image box must equal the drawn image (no letterboxing).
+        self.assertNotIn("object-fit", STYLES_CSS.replace("No object-fit", ""))
+
+    def test_screen_endpoint_requires_token_and_same_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ios = ScreenAdapter(
+                "ios",
+                [DeviceInfo("ios", "SIM-A", "iPhone 17", "Booted", "27.2", runtime_id="SIM-A")],
+            )
+            _, server = self._screen_server(tmp, ios)
+            try:
+                port = server.actual_port
+                token = server.controller.csrf_token
+                path = "/api/screen?device_id=SIM-A"
+
+                status, _, _ = _request(port, "GET", path)
+                self.assertEqual(status, 403)
+                status, _, _ = _request(port, "GET", path, headers={"X-Mobpool-Token": "wrong"})
+                self.assertEqual(status, 403)
+                status, _, _ = _request(
+                    port,
+                    "GET",
+                    path,
+                    headers={"X-Mobpool-Token": token, "Sec-Fetch-Site": "cross-site"},
+                )
+                self.assertEqual(status, 403)
+                status, _, _ = _request(
+                    port,
+                    "GET",
+                    path,
+                    headers={"Host": "evil.example:8765", "X-Mobpool-Token": token},
+                )
+                self.assertEqual(status, 403)
+                self.assertEqual(ios.capture_calls, [])
+
+                status, headers, raw = _request(
+                    port,
+                    "GET",
+                    path,
+                    headers={"X-Mobpool-Token": token, "Sec-Fetch-Site": "same-origin"},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["content-type"], "image/jpeg")
+                self.assertEqual(headers["cache-control"], "no-store")
+                self.assertTrue(raw.startswith(b"\xff\xd8"))
+                self.assertEqual(ios.capture_calls, ["SIM-A"])
+
+                status, _, _ = _request(
+                    port, "GET", "/api/screen", headers={"X-Mobpool-Token": token}
+                )
+                self.assertEqual(status, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_screen_endpoint_ownership_and_device_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ios = ScreenAdapter(
+                "ios",
+                [
+                    DeviceInfo("ios", "SIM-MINE", "iPhone 17", "Booted", "27.2", runtime_id="SIM-MINE"),
+                    DeviceInfo("ios", "SIM-THEIRS", "iPhone 16", "Booted", "27.2", runtime_id="SIM-THEIRS"),
+                    DeviceInfo("ios", "SIM-ORPHAN", "iPhone 15", "Booted", "27.2", runtime_id="SIM-ORPHAN"),
+                    DeviceInfo("ios", "SIM-OFF", "iPhone 14", "Shutdown", "27.2"),
+                ],
+            )
+            # No capture_screenshot on this adapter: capture is unsupported.
+            android = FakeAdapter(
+                "android",
+                [DeviceInfo("android", "Pixel_9", "Pixel_9", "Booted", "Android 15", runtime_id="emulator-5554")],
+            )
+            cfg = make_cfg(Path(tmp), owner_label="gui-test")
+            write_claim(cfg, "SIM-MINE", "ios", owner="gui-test", ttl_sec=600)
+            write_claim(cfg, "SIM-THEIRS", "ios", owner="someone-else", ttl_sec=600)
+            _, server = self._screen_server(tmp, ios, android)
+            try:
+                port = server.actual_port
+                auth = {"X-Mobpool-Token": server.controller.csrf_token}
+
+                def get(device_id: str) -> tuple[int, dict[str, object]]:
+                    status, headers, raw = _request(
+                        port, "GET", f"/api/screen?device_id={device_id}", headers=auth
+                    )
+                    if headers["content-type"].startswith("application/json"):
+                        return status, json.loads(raw.decode("utf-8"))
+                    return status, {}
+
+                self.assertEqual(get("SIM-MINE")[0], 200)
+                self.assertEqual(get("SIM-ORPHAN")[0], 200)
+
+                status, body = get("SIM-THEIRS")
+                self.assertEqual((status, body["code"]), (403, "not_owner"))
+                self.assertIn("someone-else", str(body["error"]))
+                self.assertNotIn("SIM-THEIRS", ios.capture_calls)
+
+                status, body = get("SIM-OFF")
+                self.assertEqual((status, body["code"]), (409, "not_running"))
+                status, body = get("NOPE")
+                self.assertEqual((status, body["code"]), (404, "not_found"))
+                status, body = get("Pixel_9")
+                self.assertEqual((status, body["code"]), (501, "unsupported"))
+
+                # A capture that fails or times out is a 502, not a crash.
+                ios.error = subprocess.TimeoutExpired(cmd="simctl", timeout=5)
+                time.sleep(SCREEN_FRAME_TTL_SEC + 0.05)
+                status, body = get("SIM-MINE")
+                self.assertEqual((status, body["code"]), (502, "failed"))
+                self.assertIn("timed out", str(body["error"]))
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_screen_capture_is_single_flight_per_device(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ios = ScreenAdapter(
+                "ios",
+                [DeviceInfo("ios", "SIM-A", "iPhone 17", "Booted", "27.2", runtime_id="SIM-A")],
+            )
+            ios.gate = threading.Event()
+            _, server = self._screen_server(tmp, ios)
+            try:
+                port = server.actual_port
+                auth = {"X-Mobpool-Token": server.controller.csrf_token}
+                results: list[tuple[int, bytes]] = []
+
+                def fetch() -> None:
+                    status, _, raw = _request(
+                        port, "GET", "/api/screen?device_id=SIM-A", headers=auth
+                    )
+                    results.append((status, raw))
+
+                threads = [threading.Thread(target=fetch) for _ in range(4)]
+                threads[0].start()
+                self.assertTrue(ios.started.wait(timeout=2.0))
+                for thread in threads[1:]:
+                    thread.start()
+                time.sleep(0.2)
+                # Followers wait on the in-flight capture instead of spawning more.
+                self.assertEqual(len(ios.capture_calls), 1)
+                ios.gate.set()
+                for thread in threads:
+                    thread.join(timeout=5.0)
+
+                self.assertEqual([status for status, _ in results], [200] * 4)
+                self.assertEqual(len({raw for _, raw in results}), 1)
+                self.assertEqual(len(ios.capture_calls), 1)
+                # Polling frames never re-list devices: only the cached state did.
+                self.assertEqual(ios.list_available_calls, 1)
+
+                # Once the shared frame is stale, the next request captures again.
+                time.sleep(SCREEN_FRAME_TTL_SEC + 0.05)
+                fetch()
+                self.assertEqual(len(ios.capture_calls), 2)
+
+                # Past the dashboard cache TTL the frame still reuses the last
+                # snapshot instead of blocking on a slow device re-listing.
+                with server.controller._state_lock:
+                    server.controller._cached_at -= 10.0
+                time.sleep(SCREEN_FRAME_TTL_SEC + 0.05)
+                fetch()
+                self.assertEqual(len(ios.capture_calls), 3)
+                self.assertEqual(ios.list_available_calls, 1)
+
+                # A lease another session takes is honoured on the next frame,
+                # even though the snapshot still says the device is unowned.
+                write_claim(server.controller.cfg, "SIM-A", "ios", owner="agent-b", ttl_sec=600)
+                time.sleep(SCREEN_FRAME_TTL_SEC + 0.05)
+                status, _, raw = _request(
+                    port, "GET", "/api/screen?device_id=SIM-A", headers=auth
+                )
+                self.assertEqual(status, 403)
+                self.assertIn("agent-b", raw.decode("utf-8"))
+                self.assertEqual(len(ios.capture_calls), 3)
+                self.assertEqual(ios.list_available_calls, 1)
+
+                # A snapshot older than the screen limit is refreshed.
+                with server.controller._state_lock:
+                    server.controller._cached_at -= 60.0
+                _request(port, "GET", "/api/screen?device_id=SIM-A", headers=auth)
+                self.assertEqual(ios.list_available_calls, 2)
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

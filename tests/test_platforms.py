@@ -142,6 +142,71 @@ class TestPlatformHelpers(unittest.TestCase):
             self.assertIn("--preserve-boot-state", captured_cmds[0])
             self.assertNotIn("--preserve-boot-state", captured_cmds[1])
 
+    def test_ios_capture_screenshot_reads_jpeg_via_private_temp_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = IOSAdapter(make_cfg(Path(tmp)))
+            calls: list[tuple[list[str], dict[str, object]]] = []
+
+            def fake_run(cmd, **kwargs):  # type: ignore[no-untyped-def]
+                calls.append((list(cmd), kwargs))
+                Path(cmd[-1]).write_bytes(b"\xff\xd8jpeg")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+            with patch("mobpool.platforms.ios.subprocess.run", side_effect=fake_run):
+                data, mime = adapter.capture_screenshot("SIM-ON")
+            self.assertEqual((data, mime), (b"\xff\xd8jpeg", "image/jpeg"))
+            cmd, kwargs = calls[0]
+            self.assertEqual(cmd[:6], ["xcrun", "simctl", "io", "SIM-ON", "screenshot", "--type=jpeg"])
+            # Never "-": Xcode 27.2 writes a file literally named "-" into the cwd.
+            out_path = Path(cmd[-1])
+            self.assertTrue(out_path.is_absolute())
+            self.assertEqual(out_path.suffix, ".jpg")
+            self.assertFalse(out_path.parent.exists(), "temporary frame directory must be removed")
+            self.assertEqual(kwargs["timeout"], 5.0)
+
+            failed = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"Invalid device")
+            with patch("mobpool.platforms.ios.subprocess.run", return_value=failed):
+                with self.assertRaisesRegex(RuntimeError, "Invalid device"):
+                    adapter.capture_screenshot("SIM-GONE")
+
+            # Exit 0 without an image file is still a failure.
+            empty = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+            with patch("mobpool.platforms.ios.subprocess.run", return_value=empty):
+                with self.assertRaises(RuntimeError):
+                    adapter.capture_screenshot("SIM-ON")
+
+    def test_android_capture_screenshot_requires_png_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch(
+                "mobpool.platforms.android.find_tool",
+                side_effect=lambda name, **kwargs: f"/fake/{name}",
+            ):
+                adapter = AndroidAdapter(make_cfg(Path(tmp)))
+            adapter.adb = "/fake/adb"
+            png = b"\x89PNG\r\n\x1a\n" + b"data"
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):  # type: ignore[no-untyped-def]
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout=png, stderr=b"")
+
+            with patch("mobpool.platforms.android.subprocess.run", side_effect=fake_run):
+                data, mime = adapter.capture_screenshot("emulator-5554")
+            self.assertEqual((data, mime), (png, "image/png"))
+            self.assertEqual(
+                calls[0], ["/fake/adb", "-s", "emulator-5554", "exec-out", "screencap", "-p"]
+            )
+
+            # adb prints errors on stdout with exit 0 for exec-out; never serve that as an image.
+            garbage = subprocess.CompletedProcess([], 0, stdout=b"error: device offline", stderr=b"")
+            with patch("mobpool.platforms.android.subprocess.run", return_value=garbage):
+                with self.assertRaises(RuntimeError):
+                    adapter.capture_screenshot("emulator-5554")
+
+            adapter.adb = None
+            with self.assertRaisesRegex(RuntimeError, "adb not found"):
+                adapter.capture_screenshot("emulator-5554")
+
 
 if __name__ == "__main__":
     unittest.main()

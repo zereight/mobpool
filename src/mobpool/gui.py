@@ -26,13 +26,17 @@ from mobpool.gui_assets import APP_JS, STYLES_CSS, render_index_html
 from mobpool.memory import mac_free_memory_pct
 from mobpool.platforms.base import PlatformAdapter
 from mobpool.service import (
+    ScreenCaptureError,
     ServiceResult,
     acquire_device,
+    capture_device_screen,
     collect_dashboard_state,
     default_adapters,
+    ensure_screen_viewable,
     init_pools,
     release_device,
     renew_device,
+    resolve_device_owner,
     set_pool_membership,
     slim_device,
 )
@@ -41,8 +45,25 @@ ALLOWED_BIND_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_BODY_BYTES = 65536
 CSP_HEADER = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
-    "img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    "img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 )
+
+# Screen viewer: a frame younger than this is shared between requests, and a
+# request waits at most this long for the device's in-flight capture.
+SCREEN_FRAME_TTL_SEC = 0.4
+SCREEN_WAIT_TIMEOUT_SEC = 6.0
+# Collecting the device list can take seconds with many devices booted, so
+# frames reuse a dashboard snapshot up to this old (the page refreshes it
+# every 8s anyway). Lease ownership is still re-read for every frame.
+SCREEN_STATE_MAX_AGE_SEC = 20.0
+SCREEN_ERROR_STATUS = {
+    "not_found": HTTPStatus.NOT_FOUND,
+    "not_running": HTTPStatus.CONFLICT,
+    "not_owner": HTTPStatus.FORBIDDEN,
+    "unsupported": HTTPStatus.NOT_IMPLEMENTED,
+    "busy": HTTPStatus.TOO_MANY_REQUESTS,
+    "failed": HTTPStatus.BAD_GATEWAY,
+}
 
 
 class JobConflictError(RuntimeError):
@@ -78,6 +99,15 @@ class JobRecord:
             "exit_code": self.exit_code,
             "data": self.data,
         }
+
+
+@dataclass
+class _ScreenSlot:
+    """Per-device capture gate: one capture subprocess at a time."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    frame: tuple[bytes, str] | None = None
+    captured_at: float = 0.0
 
 
 def validate_bind_host(host: str) -> str:
@@ -133,6 +163,9 @@ class MobpoolDashboardController:
         self._in_flight: dict[str, JobRecord] = {}
         self._recent_jobs: deque[JobRecord] = deque(maxlen=30)
         self._self_owners: set[str] = {self.default_owner}
+
+        self._screen_slots_lock = threading.Lock()
+        self._screen_slots: dict[str, _ScreenSlot] = {}
 
     def snapshot_self_owners(self) -> set[str]:
         with self._jobs_lock:
@@ -205,6 +238,73 @@ class MobpoolDashboardController:
             base["recent_jobs"] = [job.to_dict() for job in self._recent_jobs]
             base["gui_owner"] = self.default_owner
         return base
+
+    def capture_screen(self, device_id: str) -> tuple[bytes, str]:
+        """Return one screen frame of a running device this GUI may view.
+
+        The device is looked up in a recent dashboard snapshot, so a polling
+        viewer never re-lists devices per frame. Captures are single-flight
+        per device: concurrent requests wait for and share one frame.
+        """
+        cleaned = device_id.strip()
+        if not cleaned:
+            raise ValueError("device_id is required.")
+        with self._state_lock:
+            state = self._cached_state
+            if (
+                state is not None
+                and (time.monotonic() - self._cached_at) >= SCREEN_STATE_MAX_AGE_SEC
+            ):
+                state = None
+        if state is None:
+            state = self.get_state()
+        row = next(
+            (
+                dev
+                for dev in state["devices"]
+                if cleaned in (dev.get("device_id"), dev.get("runtime_id"))
+            ),
+            None,
+        )
+        if row is None:
+            raise ScreenCaptureError("not_found", f"Device not found: {cleaned}")
+        key = str(row["device_id"])
+        # Checked on every request, before a shared frame can be returned.
+        # The snapshot may be stale, so the lease is re-read from the claim
+        # files (no subprocess): a device another session just leased is
+        # hidden on the very next frame.
+        adapter = self.adapters.get(str(row.get("platform") or ""))
+        if adapter is not None:
+            lease = resolve_device_owner(
+                self.cfg,
+                adapter,
+                key,
+                check_app=False,
+                match_workspace=False,
+                self_owners=self.snapshot_self_owners(),
+            )
+            if lease is not None and not lease.is_self:
+                row = {**row, "owner": {"is_self": False, "label": lease.label}}
+        ensure_screen_viewable(row)
+        with self._screen_slots_lock:
+            slot = self._screen_slots.setdefault(key, _ScreenSlot())
+        if not slot.lock.acquire(timeout=SCREEN_WAIT_TIMEOUT_SEC):
+            raise ScreenCaptureError(
+                "busy", "A screen capture for this device is still running."
+            )
+        try:
+            if (
+                slot.frame is not None
+                and (time.monotonic() - slot.captured_at) < SCREEN_FRAME_TTL_SEC
+            ):
+                return slot.frame
+            slot.frame = None
+            frame = capture_device_screen(self.adapters, row)
+            slot.frame = frame
+            slot.captured_at = time.monotonic()
+            return frame
+        finally:
+            slot.lock.release()
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._jobs_lock:
@@ -581,6 +681,29 @@ class _MobpoolRequestHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _verify_read_token(self) -> bool:
+        """Guard for GET endpoints that expose device contents.
+
+        A custom header cannot be sent cross-origin without a CORS preflight
+        (which this server never approves), so the token doubles as a
+        same-origin proof for reads.
+        """
+        token = (self.headers.get("X-Mobpool-Token") or "").strip()
+        if not token or not hmac.compare_digest(token, self.server.controller.csrf_token):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "Missing or invalid CSRF token."},
+            )
+            return False
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch and sec_fetch != "same-origin":
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "Cross-site requests are not allowed."},
+            )
+            return False
+        return True
+
     def _verify_mutation_security(self) -> dict[str, Any] | None:
         if not self._verify_host():
             return None
@@ -713,6 +836,30 @@ class _MobpoolRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             self._send_json(HTTPStatus.OK, state)
+            return
+
+        if path == "/api/screen":
+            if not self._verify_read_token():
+                return
+            device_id = parse_qs(parsed.query).get("device_id", [""])[0]
+            try:
+                body, content_type = self.server.controller.capture_screen(device_id)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            except ScreenCaptureError as exc:
+                self._send_json(
+                    SCREEN_ERROR_STATUS.get(exc.code, HTTPStatus.BAD_GATEWAY),
+                    {"error": str(exc), "code": exc.code},
+                )
+                return
+            except Exception as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": f"Failed to capture screen: {exc}"},
+                )
+                return
+            self._send_bytes(HTTPStatus.OK, body, content_type)
             return
 
         if path.startswith("/api/jobs/"):

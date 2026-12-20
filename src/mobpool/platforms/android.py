@@ -15,6 +15,9 @@ from mobpool.platforms.base import DeviceInfo, find_tool
 _ADB_DEVICE_RE = re.compile(r"^(emulator-\d+)\s+(\S+)")
 
 
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
 def find_android_tool(name: str, subdirs: tuple[str, ...]) -> str | None:
     direct = find_tool(name)
     if direct:
@@ -264,6 +267,25 @@ class AndroidAdapter:
         return select_android_pool_candidates(
             self._list_avd_names(), count=count, owned_ids=owned_ids
         )
+
+    def capture_screenshot(
+        self, device_id: str, timeout_sec: float = 5.0
+    ) -> tuple[bytes, str]:
+        """Return one PNG frame of a running emulator's screen.
+
+        `device_id` is the adb serial (the device's runtime id).
+        """
+        if not self.adb:
+            raise RuntimeError("Android SDK adb not found")
+        proc = subprocess.run(
+            [self.adb, "-s", device_id, "exec-out", "screencap", "-p"],
+            capture_output=True,
+            timeout=timeout_sec,
+        )
+        if proc.returncode != 0 or not proc.stdout.startswith(PNG_SIGNATURE):
+            detail = proc.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(detail or f"adb screencap failed for {device_id}")
+        return proc.stdout, "image/png"
 
     def prepare_pool_device(self, device_id: str) -> None:
         if self.avdslim:
