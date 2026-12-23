@@ -41,6 +41,34 @@ def _own_files(name: str) -> tuple[Path, Path]:
     return home / f"{name}.ini", home / f"{name}.avd"
 
 
+def avd_traits(name: str) -> tuple[str, str]:
+    """(form, API level) of a device, empty where its config does not say."""
+    try:
+        text = (_own_files(name)[1] / "config.ini").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError, RuntimeError):
+        return "", ""
+    pairs = (line.partition("=") for line in text.splitlines())
+    config = {key.strip(): value.strip() for key, _, value in pairs}
+    level = re.search(
+        r"android-(\d+(?:\.\d+)*)",
+        config.get("image.sysdir.1", "") + " " + config.get("target", ""),
+    )
+    return _form(config), level.group(1) if level else ""
+
+
+def _form(config: dict[str, str]) -> str:
+    if re.search(r"wear|tv|automotive|desktop|xr", config.get("tag.id", "")):
+        return ""
+    if config.get("hw.sensor.hinge") == "yes":
+        return "foldable"
+    try:
+        shorter = min(int(config["hw.lcd.width"]), int(config["hw.lcd.height"]))
+        # Android itself calls a screen from 600 dp on a tablet.
+        return "tablet" if shorter * 160 / int(config["hw.lcd.density"]) >= 600 else "phone"
+    except (KeyError, ValueError, ZeroDivisionError):
+        return ""
+
+
 def _backing_file(image: Path) -> str:
     """The base image a qcow2 file builds on, as written in its header."""
     with image.open("rb") as handle:

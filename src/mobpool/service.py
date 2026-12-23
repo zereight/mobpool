@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 import subprocess
 import time
@@ -40,6 +40,7 @@ from mobpool.events import (
     EVENT_ACQUIRE,
     EVENT_BOOT_FAIL,
     EVENT_BOOT_START,
+    EVENT_REFUSED,
     EVENT_RELEASE,
     EVENT_RENEW,
     EVENT_RENEW_MISS,
@@ -49,12 +50,21 @@ from mobpool.drain import drain_reason
 from mobpool.host import HostRoom, read_host_room, room_reasons
 from mobpool.lock import LockTimeoutError, acquire_lock, state_lock
 from mobpool.memory import mac_free_memory_pct
+from mobpool.notify import LONG_WAIT, LOW_MEMORY, notify
 from mobpool.platforms.android import AndroidAdapter
 from mobpool.platforms.base import DeviceInfo, PlatformAdapter
 from mobpool.platforms.ios import IOSAdapter
 from mobpool.pool_store import load_pools, save_pools
 from mobpool.procs import AncestorProcess, capture_ancestors
-from mobpool.queue import Ticket, new_ticket, next_before, remove_ticket, waiting, write_ticket
+from mobpool.queue import (
+    Ticket,
+    new_ticket,
+    remove_ticket,
+    waiting,
+    waiting_before,
+    write_ticket,
+)
+from mobpool.selection import Wanted, change_tags, load_tags
 from mobpool.stale import VERDICT_CANDIDATE, StaleRow, reuse_refusal
 
 
@@ -492,6 +502,8 @@ class _Reservation:
     in_pool: bool
     # Set when `record` holds a source device that is still to be copied.
     clone: bool = False
+    os: str = ""
+    waited_sec: float = 0.0
 
 
 def _lock_timeout(exc: LockTimeoutError) -> ServiceResult:
@@ -557,6 +569,34 @@ def acquire_device(
     ttl_sec: int | None,
     owner: str | None,
     free_pct_fn: Callable[[], int | None] = mac_free_memory_pct,
+    **options: Any,
+) -> ServiceResult:
+    """Lease one device; see :func:`_acquire` for the options.
+
+    A refusal is recorded once, however long the request waited for it.
+    """
+    started = time.monotonic()
+    result = _acquire(cfg, adapters, platform, ttl_sec, owner, free_pct_fn, **options)
+    if not result.ok:
+        append_event(
+            cfg,
+            EVENT_REFUSED,
+            platform=platform,
+            owner=(owner or "").strip() or cfg.owner_label,
+            workspace=str(cfg.workspace),
+            code=result.code,
+            waited_sec=round(time.monotonic() - started, 1),
+        )
+    return result
+
+
+def _acquire(
+    cfg: MobpoolConfig,
+    adapters: dict[str, PlatformAdapter],
+    platform: str,
+    ttl_sec: int | None,
+    owner: str | None,
+    free_pct_fn: Callable[[], int | None] = mac_free_memory_pct,
     *,
     device_id: str | None = None,
     allow_non_pool: bool = False,
@@ -568,6 +608,8 @@ def acquire_device(
     request_id: str = "",
     priority: int = 0,
     clone_of: str | None = None,
+    wanted: Wanted = Wanted(),
+    keep: tuple[str, ...] = (),
     on_log: Callable[[str], None] | None = None,
 ) -> ServiceResult:
     """Lease one device: reserve it under the lock, then boot it outside.
@@ -590,6 +632,25 @@ def acquire_device(
             data={"code": "unavailable"},
         )
 
+    try:
+        refusal = getattr(adapter, "boot_refusal", lambda: None)()
+        if refusal is not None:
+            return ServiceResult(
+                ok=False,
+                exit_code=2,
+                message=f"BLOCKED: {refusal}.",
+                data={"code": "unavailable"},
+            )
+        if keep:
+            resolve_keep = getattr(adapter, "resolve_keep", None)
+            if resolve_keep is None:
+                raise ValueError(f"--keep does not apply to {platform}")
+            keep = resolve_keep(keep)
+    except ValueError as exc:
+        return ServiceResult(ok=False, exit_code=2, message=f"ERROR: {exc}")
+    except _TOOL_ERRORS as exc:
+        return _tool_error(exc)
+
     def _emit(line: str) -> None:
         if on_log is not None:
             on_log(line)
@@ -602,7 +663,12 @@ def acquire_device(
     failures: list[str] = []
     failed_ids: set[str] = set()
     said_waiting = ""
-    ticket = new_ticket(platform, (owner or "").strip() or cfg.owner_label, priority)
+    ticket = new_ticket(
+        platform,
+        (owner or "").strip() or cfg.owner_label,
+        priority,
+        choosy=bool(wanted or keep),
+    )
     try:
         while True:
             try:
@@ -624,6 +690,8 @@ def acquire_device(
                         request_id=request_id,
                         ticket=ticket,
                         exclude=failed_ids,
+                        wanted=wanted,
+                        needs_boot=bool(keep),
                         emit=_emit,
                     )
             except LockTimeoutError as exc:
@@ -633,7 +701,7 @@ def acquire_device(
 
             if isinstance(outcome, _Reservation):
                 remove_ticket(cfg, ticket)
-                result = _boot_reserved(cfg, adapter, outcome, ttl_sec, _emit)
+                result = _boot_reserved(cfg, adapter, outcome, ttl_sec, _emit, keep)
                 if result.ok:
                     return result
                 failures.append(result.message)
@@ -645,6 +713,8 @@ def acquire_device(
 
             if outcome.ok:
                 return outcome
+            waited = time.monotonic() - started
+            _send_notices(cfg, platform, outcome, waited)
             budget = wait_sec
             if outcome.code in _SHORT_WAITS:
                 budget = max(budget, _START_GRACE_SEC)
@@ -655,10 +725,32 @@ def acquire_device(
                 said_waiting = outcome.message
                 _emit(f"WAIT up to {int(remaining)}s: {outcome.message}")
             if wait_sec > 0:
-                write_ticket(cfg, ticket, blocking=outcome.code in _SHARED_WAITS)
+                # Waiting for one kind of device keeps nobody from another.
+                picky = outcome.code == "no_device" and ticket.choosy
+                write_ticket(
+                    cfg, ticket, blocking=outcome.code in _SHARED_WAITS and not picky
+                )
             time.sleep(min(_WAIT_POLL_SEC, remaining))
     finally:
         remove_ticket(cfg, ticket)
+
+
+def _send_notices(
+    cfg: MobpoolConfig, platform: str, refusal: ServiceResult, waited_sec: float
+) -> None:
+    """Tell the person about a shortage, if they asked for that."""
+    # Every reason that is about memory says so; caps and disk do not.
+    short = [text for text in refusal.data.get("reasons", ()) if "memory" in text]
+    if short:
+        notify(cfg, LOW_MEMORY, platform, f"No {platform} device can boot: {short[0]}")
+    if waited_sec >= cfg.notify_wait_min * 60:
+        notify(
+            cfg,
+            LONG_WAIT,
+            platform,
+            f"A request for an {platform} device has waited "
+            f"{int(waited_sec // 60)} min ({refusal.code})",
+        )
 
 
 def _boot_failure(failures: list[str]) -> ServiceResult:
@@ -688,6 +780,8 @@ def _reserve_device(
     request_id: str,
     ticket: Ticket,
     exclude: set[str],
+    wanted: Wanted,
+    needs_boot: bool,
     emit: Callable[[str], None],
 ) -> _Reservation | ServiceResult:
     """Pick a device while holding the acquire lock.
@@ -717,11 +811,16 @@ def _reserve_device(
                 f"you already hold {len(held)}/{cfg.owner_cap} devices "
                 f"({', '.join(held)}). Release one first.",
             )
-    ahead = next_before(cfg, ticket)
-    if ahead is not None:
+    ahead = waiting_before(cfg, ticket)
+
+    def _queued(first: Ticket) -> ServiceResult:
         return _blocked(
-            "queued", f"{ahead.owner or 'another session'} is waiting for {platform} first."
+            "queued", f"{first.owner or 'another session'} is waiting for {platform} first."
         )
+
+    for other in ahead:
+        if not other.choosy:
+            return _queued(other)
 
     def _owner_of(candidate_id: str) -> OwnerInfo | None:
         return resolve_device_owner(
@@ -769,7 +868,22 @@ def _reserve_device(
                 ),
                 data={"code": "no_pool"},
             )
-        candidates = [item for item in pool_ids if item not in exclude]
+        matching = pool_ids
+        if wanted:
+            tags = load_tags(cfg)
+            matching = [
+                item
+                for item in pool_ids
+                if item in devices and wanted.accepts(devices[item], tags.get(item, []))
+            ]
+            if not matching:
+                return _blocked(
+                    "no_match",
+                    f"no {platform} pool device matches {wanted.describe()}. "
+                    "See what there is: mobpool tag",
+                    retryable=False,
+                )
+        candidates = [item for item in matching if item not in exclude]
 
     # A running device needs no new slot and no more memory, so it comes
     # before the caps are looked at.
@@ -778,7 +892,10 @@ def _reserve_device(
         dev = devices.get(candidate_id)
         if dev is None or dev.state != "Booted":
             continue
-        refusal = reuse_refusal(cfg, adapter, candidate_id, explicit=reuse_booted)
+        if needs_boot:
+            refusal: str | None = "--keep needs a fresh boot"
+        else:
+            refusal = reuse_refusal(cfg, adapter, candidate_id, explicit=reuse_booted)
         if refusal is not None:
             kept.append(f"{candidate_id}: {refusal}")
             continue
@@ -794,9 +911,19 @@ def _reserve_device(
                 ancestors=ancestors,
                 request_id=request_id,
             )
-        _record_lease_event(cfg, EVENT_ACQUIRE, record, ancestors, reused=True)
+        _record_lease_event(
+            cfg,
+            EVENT_ACQUIRE,
+            record,
+            ancestors,
+            reused=True,
+            os=dev.os_key,
+            waited_sec=round(time.time() - ticket.since, 1),
+        )
         return _acquired(record, dev.target_id, in_pool=True, reused=True)
 
+    if ahead:
+        return _queued(ahead[0])
     booting = booting_claims(cfg)
     for claim in booting:
         listed = next(
@@ -850,7 +977,12 @@ def _reserve_device(
             # A source is never started, so its history must not say so.
             _record_lease_event(cfg, EVENT_BOOT_START, record, ancestors)
         return _Reservation(
-            record, ancestors, in_pool=candidate_id in pool_ids, clone=clone
+            record,
+            ancestors,
+            in_pool=candidate_id in pool_ids,
+            clone=clone,
+            os=dev.os_key,
+            waited_sec=round(time.time() - ticket.since, 1),
         )
 
     if skipped:
@@ -935,6 +1067,7 @@ def _boot_reserved(
     reservation: _Reservation,
     ttl_sec: int | None,
     emit: Callable[[str], None],
+    keep: tuple[str, ...] = (),
 ) -> ServiceResult:
     if reservation.clone:
         try:
@@ -951,7 +1084,12 @@ def _boot_reserved(
             adapter.prepare_pool_device(device_id)
         kind = "pool device" if reservation.in_pool else "device"
         emit(f"Booting {record.platform} {kind} {device_id}...")
-        target_id = adapter.boot_and_slim(device_id)
+        started = time.monotonic()
+        if keep:
+            target_id = adapter.boot_and_slim(device_id, keep=keep)  # type: ignore[call-arg]
+        else:
+            target_id = adapter.boot_and_slim(device_id)
+        boot_sec = round(time.monotonic() - started, 1)
         with state_lock(cfg.config_dir):
             lease = activate_claim(
                 cfg,
@@ -970,7 +1108,15 @@ def _boot_reserved(
             exit_code=1,
             message=f"{device_id} was taken over while it was booting; left as it is",
         )
-    _record_lease_event(cfg, EVENT_ACQUIRE, lease, reservation.ancestors)
+    _record_lease_event(
+        cfg,
+        EVENT_ACQUIRE,
+        lease,
+        reservation.ancestors,
+        os=reservation.os,
+        waited_sec=reservation.waited_sec,
+        boot_sec=boot_sec,
+    )
     return _acquired(lease, target_id, in_pool=reservation.in_pool, reused=False)
 
 
@@ -1043,7 +1189,7 @@ def _clone_reserved(
     _record_lease_event(
         cfg, EVENT_BOOT_START, record, source.ancestors, clone_of=source.device_id
     )
-    return _Reservation(record, source.ancestors, in_pool=False)
+    return replace(reservation, record=record, in_pool=False, clone=False)
 
 
 def _wait_until_off(adapter: PlatformAdapter, device_id: str) -> None:
@@ -1370,6 +1516,61 @@ def slim_device(
         )
     except RuntimeError as exc:
         return _tool_error(exc)
+
+
+def list_pool(
+    cfg: MobpoolConfig, adapters: dict[str, PlatformAdapter]
+) -> list[dict[str, Any]]:
+    """The pool devices with everything an acquire can choose them by."""
+    tags = load_tags(cfg)
+    rows: list[dict[str, Any]] = []
+    for platform, ids in load_pools(cfg).items():
+        adapter = adapters[platform]
+        if not ids or not adapter.is_available()[0]:
+            continue
+        devices = {dev.device_id: dev for dev in _list_strict(adapter)}
+        for device_id in ids:
+            dev = devices.get(device_id)
+            rows.append(
+                {
+                    "platform": platform,
+                    "device_id": device_id,
+                    "name": dev.name if dev else "",
+                    "os": dev.os_key if dev else "",
+                    "form": dev.form if dev else "",
+                    "tags": tags.get(device_id, []),
+                    "installed": dev is not None,
+                }
+            )
+    return rows
+
+
+def tag_device(
+    cfg: MobpoolConfig,
+    adapters: dict[str, PlatformAdapter],
+    device_or_runtime_id: str,
+    add: list[str],
+    remove: list[str],
+) -> ServiceResult:
+    _adapter, dev = find_device_by_id(adapters, device_or_runtime_id)
+    # The tags of a deleted device can still be removed by its id.
+    if dev is None and add:
+        return ServiceResult(
+            ok=False, exit_code=2, message=f"Unknown device: {device_or_runtime_id}",
+            data={"code": "unknown_device"},
+        )
+    device_id = dev.device_id if dev else device_or_runtime_id
+    try:
+        with state_lock(cfg.config_dir):
+            tags = change_tags(cfg, device_id, add, remove)
+    except LockTimeoutError as exc:
+        return _lock_timeout(exc)
+    return ServiceResult(
+        ok=True,
+        exit_code=0,
+        message=f"{device_id}: {', '.join(tags) or 'no tags'}",
+        data={"device_id": device_id, "tags": tags},
+    )
 
 
 def reclaim_stale(

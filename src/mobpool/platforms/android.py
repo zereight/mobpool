@@ -10,7 +10,7 @@ import subprocess
 import time
 
 from mobpool.config import MobpoolConfig
-from mobpool.platforms.avd_files import copy_avd, delete_avd
+from mobpool.platforms.avd_files import avd_traits, copy_avd, delete_avd
 from mobpool.platforms.base import DeviceInfo, DeviceListError, find_tool
 from mobpool.procs import process_start_time
 
@@ -213,6 +213,7 @@ class AndroidAdapter:
     def _devices(self, booted: dict[str, str]) -> list[DeviceInfo]:
         avds = self._list_avd_names()
         all_names = list(dict.fromkeys([*avds, *booted.keys()]))
+        traits = {avd: avd_traits(avd) for avd in all_names}
         return [
             DeviceInfo(
                 platform="android",
@@ -220,6 +221,8 @@ class AndroidAdapter:
                 name=avd,
                 state="Booted" if avd in booted else "Shutdown",
                 runtime_id=booted.get(avd, ""),
+                form=traits[avd][0],
+                os_key=traits[avd][1],
             )
             for avd in all_names
         ]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import replace
 import json
 import re
 import signal
@@ -13,12 +14,14 @@ import time
 from typing import Callable, Iterator, Sequence
 
 from mobpool.claims import prune_expired_claims
-from mobpool.config import MobpoolConfig, load_config
+from mobpool.config import LoadedConfig, MobpoolConfig, load_config, load_settings
+from mobpool.doctor import ERROR, diagnose
 from mobpool.drain import clear_drain, set_drain
 from mobpool.memory import mac_free_memory_pct
 from mobpool.platforms.base import PlatformAdapter
 from mobpool.queue import PRIORITY_LIMIT
 from mobpool.runner import RUN_FAILED, run_with_device
+from mobpool.selection import FORMS, OS_RE, TAG_RE, Wanted
 from mobpool.service import (
     ServiceResult,
     acquire_device,
@@ -27,6 +30,7 @@ from mobpool.service import (
     evaluate_preflight_report,
     init_pools,
     list_clones,
+    list_pool,
     platforms_for,
     prune_clones,
     reclaim_stale,
@@ -34,8 +38,10 @@ from mobpool.service import (
     renew_device,
     resolve_device_owner,
     slim_device,
+    tag_device,
 )
 from mobpool.stale import collect_stale, format_stale_report, stale_summary
+from mobpool.stats import collect_stats, format_stats
 
 
 def _finish(result: ServiceResult, as_json: bool) -> int:
@@ -196,13 +202,35 @@ def parse_priority(text: str) -> int:
 
 
 def parse_duration(text: str) -> int:
-    """Seconds from ``90``, ``90s``, ``5m`` or ``1h``."""
-    match = re.fullmatch(r"(\d+)([smh]?)", text.strip())
+    """Seconds from ``90``, ``90s``, ``5m``, ``1h`` or ``7d``."""
+    match = re.fullmatch(r"(\d+)([smhd]?)", text.strip())
     if not match:
         raise argparse.ArgumentTypeError(
-            f"{text!r} is not a duration such as 90s, 5m or 1h"
+            f"{text!r} is not a duration such as 90s, 5m, 1h or 7d"
         )
-    return int(match.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[match.group(2)]
+    unit = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
+    return int(match.group(1)) * unit
+
+
+def parse_os(text: str) -> str:
+    if not OS_RE.fullmatch(text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a version such as 27 or 27.2")
+    return text
+
+
+def parse_tag(text: str) -> str:
+    if not TAG_RE.fullmatch(text):
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a tag: lower-case letters, digits, '.', '_' or '-'"
+        )
+    return text
+
+
+def parse_names(text: str) -> tuple[str, ...]:
+    names = tuple(part.strip() for part in text.split(",") if part.strip())
+    if not names:
+        raise argparse.ArgumentTypeError("expected names such as push,photos")
+    return names
 
 
 @contextmanager
@@ -222,41 +250,49 @@ def _sigterm_as_exit() -> Iterator[None]:
         signal.signal(signal.SIGTERM, previous)
 
 
+def _lease_from_args(
+    cfg: MobpoolConfig,
+    adapters: dict[str, PlatformAdapter],
+    args: argparse.Namespace,
+    free_pct_fn: Callable[[], int | None],
+    on_log: Callable[[str], None],
+    request_id: str = "",
+) -> ServiceResult:
+    """The lease that the options shared by `acquire` and `run` ask for."""
+    with _sigterm_as_exit():
+        return acquire_device(
+            cfg,
+            adapters,
+            platform=args.platform,
+            ttl_sec=args.ttl,
+            owner=args.owner,
+            free_pct_fn=free_pct_fn,
+            wait_sec=args.wait,
+            reuse_booted=args.reuse_booted,
+            request_id=request_id,
+            priority=args.priority,
+            clone_of=args.clone_of,
+            wanted=Wanted(args.os or "", args.form or "", tuple(args.tag)),
+            keep=args.keep,
+            on_log=on_log,
+        )
+
+
 def cmd_acquire(
     cfg: MobpoolConfig,
     adapters: dict[str, PlatformAdapter],
-    platform: str,
-    ttl_sec: int | None,
-    owner: str | None,
+    args: argparse.Namespace,
     free_pct_fn: Callable[[], int | None],
-    wait_sec: float = 0.0,
-    reuse_booted: bool = False,
-    request_id: str = "",
-    priority: int = 0,
-    clone_of: str | None = None,
-    as_json: bool = False,
 ) -> int:
+    as_json = args.as_json
+
     def _log(line: str) -> None:
         if as_json or line.startswith(("SKIP ", "WAIT ")):
             print(line, file=sys.stderr)
         else:
             print(line)
 
-    with _sigterm_as_exit():
-        result = acquire_device(
-            cfg,
-            adapters,
-            platform=platform,
-            ttl_sec=ttl_sec,
-            owner=owner,
-            free_pct_fn=free_pct_fn,
-            wait_sec=wait_sec,
-            reuse_booted=reuse_booted,
-            request_id=request_id,
-            priority=priority,
-            clone_of=clone_of,
-            on_log=_log,
-        )
+    result = _lease_from_args(cfg, adapters, args, free_pct_fn, _log, args.request_id)
     return _finish(result, as_json)
 
 
@@ -272,20 +308,7 @@ def cmd_run(
     def _log(line: str) -> None:
         print(line, file=sys.stderr)
 
-    with _sigterm_as_exit():
-        lease = acquire_device(
-            cfg,
-            adapters,
-            platform=args.platform,
-            ttl_sec=args.ttl,
-            owner=args.owner,
-            free_pct_fn=free_pct_fn,
-            wait_sec=args.wait,
-            reuse_booted=args.reuse_booted,
-            priority=args.priority,
-            clone_of=args.clone_of,
-            on_log=_log,
-        )
+    lease = _lease_from_args(cfg, adapters, args, free_pct_fn, _log)
     _log(lease.message)
     if not lease.ok:
         return RUN_FAILED
@@ -329,6 +352,117 @@ def cmd_clones(
     if not rows and not removed:
         print("No clones.")
     return 0
+
+
+def cmd_tag(
+    cfg: MobpoolConfig, adapters: dict[str, PlatformAdapter], args: argparse.Namespace
+) -> int:
+    """Change a device's tags, or list what `acquire` can choose from."""
+    if args.device_id:
+        return _finish(
+            tag_device(cfg, adapters, args.device_id, args.tags, args.remove), args.as_json
+        )
+    rows = list_pool(cfg, adapters)
+    if args.as_json:
+        print(json.dumps({"ok": True, "code": "ok", "devices": rows}, indent=2))
+        return 0
+    for row in rows:
+        about = (
+            f"os {row['os'] or '?'}, {row['form'] or 'unknown form'}"
+            if row["installed"]
+            else "not installed"
+        )
+        tags = f"  [{', '.join(row['tags'])}]" if row["tags"] else ""
+        name = f" ({row['name']})" if row["name"] not in ("", row["device_id"]) else ""
+        print(f"[{row['platform']}] {row['device_id']}{name}  {about}{tags}")
+    if not rows:
+        print("No pool devices. Run: mobpool init")
+    return 0
+
+
+def cmd_stats(
+    cfg: MobpoolConfig, platform_sel: str, since_sec: int, as_json: bool
+) -> int:
+    report = collect_stats(cfg, platforms_for(platform_sel), since_sec)
+    if as_json:
+        print(
+            json.dumps(
+                {"ok": True, "code": "ok", "since_sec": since_sec, "platforms": report},
+                indent=2,
+            )
+        )
+        return 0
+    for line in format_stats(report):
+        print(line)
+    return 0
+
+
+def cmd_config(loaded: LoadedConfig, action: str, as_json: bool) -> int:
+    problems = [*loaded.problems]
+    problems += [f"unknown key {key!r} in {loaded.config_file}" for key in loaded.unknown_keys]
+    if action == "check":
+        text = "\n".join(problems) or f"Settings are fine ({loaded.config_file})."
+        return _finish(
+            ServiceResult(
+                not problems,
+                1 if problems else 0,
+                text,
+                {
+                    "code": "invalid_config" if problems else "ok",
+                    "problems": problems,
+                    "config_file": str(loaded.config_file),
+                },
+            ),
+            as_json,
+        )
+    rows: list[dict[str, object]] = []
+    for item in loaded.settings:
+        value = item.value
+        if item.key == "notify_webhook" and value:
+            value = "(set)"  # The address may hold a secret.
+        elif isinstance(value, tuple):
+            value = list(value)
+        elif value is not None and not isinstance(value, (bool, int, float)):
+            value = str(value)
+        rows.append({"env": item.env, "key": item.key, "value": value, "source": item.source})
+    if as_json:
+        print(json.dumps({"ok": True, "code": "ok", "settings": rows}, indent=2))
+        return 0
+    for row in rows:
+        value = row["value"]
+        shown = " ".join(value) if isinstance(value, list) else value
+        print(
+            f"{row['key'] or '-':<25} {'-' if shown in ('', None) else shown}  "
+            f"({row['source']}, {row['env']})"
+        )
+    return 0
+
+
+def cmd_doctor(
+    loaded: LoadedConfig,
+    adapters: dict[str, PlatformAdapter],
+    platform_sel: str,
+    as_json: bool,
+) -> int:
+    found = diagnose(loaded, adapters, platforms_for(platform_sel))
+    failed = any(item.level == ERROR for item in found)
+    lines = [
+        f"{item.level.upper():<7} [{item.area}] {item.text}"
+        + (f"\n        fix: {item.fix}" if item.fix else "")
+        for item in found
+    ]
+    return _finish(
+        ServiceResult(
+            not failed,
+            1 if failed else 0,
+            "\n".join(lines) or "Everything fits together.",
+            {
+                "code": "problems_found" if failed else "ok",
+                "findings": [item.to_dict() for item in found],
+            },
+        ),
+        as_json,
+    )
 
 
 def cmd_drain(cfg: MobpoolConfig, reason: str, as_json: bool) -> int:
@@ -493,6 +627,27 @@ def _add_lease_options(parser: argparse.ArgumentParser) -> None:
         metavar="DEVICE",
         help="Lease a throwaway copy of this shut down device; release deletes the copy.",
     )
+    parser.add_argument(
+        "--os",
+        type=parse_os,
+        metavar="VERSION",
+        help="Only a device with this iOS version or Android API level (27 also accepts 27.2).",
+    )
+    parser.add_argument("--form", choices=FORMS, help="Only a device of this form factor.")
+    parser.add_argument(
+        "--tag",
+        type=parse_tag,
+        action="append",
+        default=[],
+        help="Only a device with this tag (see `mobpool tag`); repeat to ask for several.",
+    )
+    parser.add_argument(
+        "--keep",
+        type=parse_names,
+        default=(),
+        metavar="NAMES",
+        help="iOS: services this lease needs although slimming turns them off, such as push,photos.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -549,6 +704,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --prune: also delete copies released with --keep-apps.",
     )
 
+    p_tag = sub.add_parser("tag", help="Tag a device, or list the pool with OS, form and tags.")
+    p_tag.add_argument("device_id", nargs="?")
+    p_tag.add_argument("tags", nargs="*", type=parse_tag, help="Tags to add.")
+    p_tag.add_argument("--remove", type=parse_tag, action="append", default=[], metavar="TAG")
+
+    p_stats = sub.add_parser("stats", help="Wait and boot times, failures and refusals.")
+    p_stats.add_argument("--platform", choices=("ios", "android", "all"), default="all")
+    p_stats.add_argument(
+        "--since", type=parse_duration, default=7 * 86400, metavar="TIME", help="Default 7d."
+    )
+
+    p_doctor = sub.add_parser(
+        "doctor", help="Find what does not fit together, with the fix. Changes nothing."
+    )
+    p_doctor.add_argument("--platform", choices=("ios", "android", "all"), default="all")
+
+    p_config = sub.add_parser("config", help="Show settings and their source, or check them.")
+    p_config.add_argument("action", choices=("list", "check"))
+
     p_drain = sub.add_parser("drain", help="Stop handing out devices; running leases go on.")
     p_drain.add_argument("--reason", default="maintenance")
     p_resume = sub.add_parser("resume", help="Hand out devices again after a drain.")
@@ -600,7 +774,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bypass ownership protection when slimming a booted device.",
     )
 
-    for command in (p_init, p_pre, p_acq, p_ren, p_rel, p_own, p_slim, p_clones, p_drain, p_resume):
+    for command in (
+        p_init, p_pre, p_acq, p_ren, p_rel, p_own, p_slim, p_clones, p_drain, p_resume,
+        p_tag, p_stats, p_doctor, p_config,
+    ):
         command.add_argument(
             "--json",
             action="store_true",
@@ -628,6 +805,22 @@ def run_cli(
         parser.error("run needs a command: mobpool run [options] -- command [args...]")
     if args.command == "stale" and args.clean and not args.apply:
         parser.error("--clean needs --apply")
+    if args.command in ("acquire", "run") and args.clone_of and (
+        args.os or args.form or args.tag
+    ):
+        parser.error("--clone-of already names the device; drop --os, --form and --tag")
+    if args.command == "tag" and args.device_id and not (args.tags or args.remove):
+        parser.error("say which tags to add, or use --remove TAG")
+    if args.command in ("config", "doctor"):
+        # These report the settings' problems themselves.
+        loaded = load_settings()
+        if cfg is not None:
+            loaded = replace(loaded, config=cfg)
+        if args.command == "config":
+            return cmd_config(loaded, args.action, args.as_json)
+        return cmd_doctor(
+            loaded, adapters or default_adapters(loaded.config), args.platform, args.as_json
+        )
     config = cfg or load_config()
     resolved_adapters = adapters or default_adapters(config)
 
@@ -643,26 +836,17 @@ def run_cli(
             config, resolved_adapters, args.platform, free_pct_fn, args.as_json
         )
     if command == "acquire":
-        return cmd_acquire(
-            config,
-            resolved_adapters,
-            args.platform,
-            args.ttl,
-            args.owner,
-            free_pct_fn,
-            wait_sec=args.wait,
-            reuse_booted=args.reuse_booted,
-            request_id=args.request_id,
-            priority=args.priority,
-            clone_of=args.clone_of,
-            as_json=args.as_json,
-        )
+        return cmd_acquire(config, resolved_adapters, args, free_pct_fn)
     if command == "run":
         return cmd_run(config, resolved_adapters, args, run_command, free_pct_fn)
     if command == "clones":
         return cmd_clones(
             config, resolved_adapters, args.prune, args.include_kept, args.as_json
         )
+    if command == "tag":
+        return cmd_tag(config, resolved_adapters, args)
+    if command == "stats":
+        return cmd_stats(config, args.platform, args.since, args.as_json)
     if command == "drain":
         return cmd_drain(config, args.reason, args.as_json)
     if command == "resume":
