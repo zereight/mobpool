@@ -270,6 +270,41 @@ class IOSAdapter:
         )
         return proc.returncode == 0
 
+    def clone_device(self, source_id: str, name: str) -> str:
+        """Copy a shut down simulator; returns the UDID of the copy.
+
+        Not plain `simctl clone`: its copies keep links into the source's
+        folder. simslim repairs those, and starts the source for a moment to
+        read which services it runs.
+        """
+        before = {dev.device_id for dev in self.list_available_strict()}
+        done = subprocess.run(
+            [self._simslim_cmd(), "clone", source_id, name],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        made = [
+            dev.device_id
+            for dev in self.list_available_strict()
+            if dev.name == name and dev.device_id not in before
+        ]
+        if done.returncode != 0 or len(made) != 1:
+            detail = (done.stderr or done.stdout).strip() or "no copy appeared"
+            raise RuntimeError(f"simslim clone of {source_id} failed: {detail}")
+        return made[0]
+
+    def delete_clone(self, device_id: str) -> None:
+        """Callers must have asked clones.deletion_refusal first."""
+        done = subprocess.run(
+            ["xcrun", "simctl", "delete", device_id],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if done.returncode != 0:
+            raise RuntimeError(done.stderr.strip() or f"could not delete {device_id}")
+
     def _uninstall_user_apps(self, device_id: str) -> None:
         try:
             listed = subprocess.run(

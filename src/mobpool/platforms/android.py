@@ -10,6 +10,7 @@ import subprocess
 import time
 
 from mobpool.config import MobpoolConfig
+from mobpool.platforms.avd_files import copy_avd, delete_avd
 from mobpool.platforms.base import DeviceInfo, DeviceListError, find_tool
 from mobpool.procs import process_start_time
 
@@ -373,6 +374,15 @@ class AndroidAdapter:
             timeout=30,
         )
         return proc.returncode == 0
+
+    def clone_device(self, source_id: str, name: str) -> str:
+        """Copy a shut down AVD; its name is also its id."""
+        copy_avd(source_id, name)
+        return name
+
+    def delete_clone(self, device_id: str) -> None:
+        """Callers must have asked clones.deletion_refusal first."""
+        delete_avd(device_id)
 
     def _uninstall_third_party_apps(self, serial: str) -> None:
         if not self.adb:

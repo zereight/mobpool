@@ -26,7 +26,9 @@ from mobpool.service import (
     default_adapters,
     evaluate_preflight_report,
     init_pools,
+    list_clones,
     platforms_for,
+    prune_clones,
     reclaim_stale,
     release_device,
     renew_device,
@@ -231,6 +233,7 @@ def cmd_acquire(
     reuse_booted: bool = False,
     request_id: str = "",
     priority: int = 0,
+    clone_of: str | None = None,
     as_json: bool = False,
 ) -> int:
     def _log(line: str) -> None:
@@ -251,6 +254,7 @@ def cmd_acquire(
             reuse_booted=reuse_booted,
             request_id=request_id,
             priority=priority,
+            clone_of=clone_of,
             on_log=_log,
         )
     return _finish(result, as_json)
@@ -279,6 +283,7 @@ def cmd_run(
             wait_sec=args.wait,
             reuse_booted=args.reuse_booted,
             priority=args.priority,
+            clone_of=args.clone_of,
             on_log=_log,
         )
     _log(lease.message)
@@ -292,6 +297,38 @@ def cmd_run(
         keep_apps=args.keep_apps,
         allow_sleep=args.allow_sleep,
     )
+
+
+def cmd_clones(
+    cfg: MobpoolConfig,
+    adapters: dict[str, PlatformAdapter],
+    prune: bool,
+    include_kept: bool,
+    as_json: bool,
+) -> int:
+    try:
+        removed = prune_clones(cfg, adapters, include_kept=include_kept) if prune else []
+        rows = list_clones(cfg, adapters)
+    except RuntimeError as exc:
+        return _finish(
+            ServiceResult(False, 1, f"ERROR: {exc}", {"code": "tool_failed"}), as_json
+        )
+    if as_json:
+        print(json.dumps({"ok": True, "code": "ok", "clones": rows, "pruned": removed}, indent=2))
+        return 0
+    for item in removed:
+        result = "DELETED" if item["deleted"] else f"LEFT ({item['reason']})"
+        print(f"{result} {item['name']} {item['device_id']}")
+    for row in rows:
+        holder = row["owner"]["display"] if row["owner"] else "no lease"
+        kept = ", kept" if row["kept"] else ""
+        print(
+            f"[{row['platform']}] {row['device_id'] or '-'} {row['name']} "
+            f"{row['state']}, copy of {row['source_id']}, {holder}{kept}"
+        )
+    if not rows and not removed:
+        print("No clones.")
+    return 0
 
 
 def cmd_drain(cfg: MobpoolConfig, reason: str, as_json: bool) -> int:
@@ -451,6 +488,11 @@ def _add_lease_options(parser: argparse.ArgumentParser) -> None:
         metavar="N",
         help="Place among waiting requests, -1000 to 1000; waiting raises it over time.",
     )
+    parser.add_argument(
+        "--clone-of",
+        metavar="DEVICE",
+        help="Lease a throwaway copy of this shut down device; release deletes the copy.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -495,6 +537,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-sleep",
         action="store_true",
         help="Do not keep the Mac awake while the command runs.",
+    )
+
+    p_clones = sub.add_parser("clones", help="List or clean up copies made by --clone-of.")
+    p_clones.add_argument(
+        "--prune", action="store_true", help="Delete copies that no lease uses any more."
+    )
+    p_clones.add_argument(
+        "--include-kept",
+        action="store_true",
+        help="With --prune: also delete copies released with --keep-apps.",
     )
 
     p_drain = sub.add_parser("drain", help="Stop handing out devices; running leases go on.")
@@ -548,7 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bypass ownership protection when slimming a booted device.",
     )
 
-    for command in (p_init, p_pre, p_acq, p_ren, p_rel, p_own, p_slim, p_drain, p_resume):
+    for command in (p_init, p_pre, p_acq, p_ren, p_rel, p_own, p_slim, p_clones, p_drain, p_resume):
         command.add_argument(
             "--json",
             action="store_true",
@@ -602,10 +654,15 @@ def run_cli(
             reuse_booted=args.reuse_booted,
             request_id=args.request_id,
             priority=args.priority,
+            clone_of=args.clone_of,
             as_json=args.as_json,
         )
     if command == "run":
         return cmd_run(config, resolved_adapters, args, run_command, free_pct_fn)
+    if command == "clones":
+        return cmd_clones(
+            config, resolved_adapters, args.prune, args.include_kept, args.as_json
+        )
     if command == "drain":
         return cmd_drain(config, args.reason, args.as_json)
     if command == "resume":
@@ -645,7 +702,11 @@ def run_cli(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    return run_cli(argv)
+    try:
+        return run_cli(argv)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

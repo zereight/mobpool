@@ -34,6 +34,8 @@ mobpool stale                                  # read-only report of pool device
 mobpool slim <id> [--force]                    # apply slim profile (blocks foreign-owned devices without --force)
 ```
 
+If the user names a prepared device, lease a throwaway copy with `--clone-of <device>` on `acquire` or `run`; `release` deletes the copy. Never delete simulators or AVDs yourself.
+
 Add `--json` to any command for one JSON object. Retry only when `retryable` is true; otherwise act on `code` or tell the user.
 
 Optional, for replaying a flow on the one device you acquired:
