@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import subprocess
+import time
 from typing import Any, Callable
 
 from mobpool.claims import (
     ClaimRecord,
+    STATE_BOOTING,
     OwnerInfo,
+    activate_claim,
+    booting_claims,
     prune_expired_claims,
     read_active_claim,
     remove_claim,
@@ -19,6 +24,8 @@ from mobpool.claims import (
 from mobpool.config import MobpoolConfig
 from mobpool.events import (
     EVENT_ACQUIRE,
+    EVENT_BOOT_FAIL,
+    EVENT_BOOT_START,
     EVENT_RELEASE,
     EVENT_RENEW,
     EVENT_RENEW_MISS,
@@ -31,6 +38,7 @@ from mobpool.platforms.base import DeviceInfo, PlatformAdapter
 from mobpool.platforms.ios import IOSAdapter
 from mobpool.pool_store import load_pools, save_pools
 from mobpool.procs import AncestorProcess, capture_ancestors
+from mobpool.stale import reuse_refusal
 
 
 @dataclass(frozen=True)
@@ -238,6 +246,16 @@ def evaluate_preflight_report(
     return len(reasons) == 0, reasons
 
 
+_RUNNING_STATES = frozenset({"Booted", "Booting"})
+
+# Devices one acquire may try before it gives up; each can take minutes.
+MAX_BOOT_ATTEMPTS = 3
+# How long an acquire without --wait still queues behind another boot.
+_START_GRACE_SEC = 10.0
+_WAIT_POLL_SEC = 2.0
+_TOOL_ERRORS = (RuntimeError, OSError, subprocess.SubprocessError)
+
+
 def _collect_boot_snapshot(
     adapters: dict[str, PlatformAdapter],
 ) -> tuple[dict[str, int], dict[str, str], dict[str, list[DeviceInfo]]]:
@@ -257,9 +275,12 @@ def _collect_boot_snapshot(
             unavailable[plat] = reason
             available_by_platform[plat] = []
             continue
-        devices = list(adapter.list_available())
+        # A failed query must not read as "nothing is running": that would
+        # let every cap through.
+        lister = getattr(adapter, "list_available_strict", adapter.list_available)
+        devices = list(lister())
         available_by_platform[plat] = devices
-        counts[plat] = sum(1 for dev in devices if dev.state == "Booted")
+        counts[plat] = sum(1 for dev in devices if dev.state in _RUNNING_STATES)
     return counts, unavailable, available_by_platform
 
 
@@ -360,15 +381,17 @@ def init_pools(
     )
 
 
-def _record_acquire_event(
+def _record_lease_event(
     cfg: MobpoolConfig,
+    event: str,
     record: ClaimRecord,
     ancestors: tuple[AncestorProcess, ...],
+    **fields: Any,
 ) -> None:
-    """Append the `acquire` event for a freshly written lease."""
+    """Append an event that starts a lease cycle (`boot_start`, `acquire`)."""
     append_event(
         cfg,
-        EVENT_ACQUIRE,
+        event,
         device_id=record.device_id,
         platform=record.platform,
         owner=record.owner,
@@ -377,6 +400,50 @@ def _record_acquire_event(
         expires_at=record.expires_at,
         session=record.session,
         ancestors=[ancestor.to_dict() for ancestor in ancestors],
+        lease_id=record.lease_id,
+        boot_session=record.boot_session,
+        **fields,
+    )
+
+
+@dataclass(frozen=True)
+class _Reservation:
+    """A device this process may boot, recorded as a booting lease."""
+
+    record: ClaimRecord
+    ancestors: tuple[AncestorProcess, ...]
+    in_pool: bool
+
+
+def _blocked(code: str, message: str, *, retryable: bool = True, **data: Any) -> ServiceResult:
+    return ServiceResult(
+        ok=False,
+        exit_code=1,
+        message=f"BLOCKED: {message}",
+        data={"code": code, "retryable": retryable, **data},
+    )
+
+
+def _acquired(
+    record: ClaimRecord, target_id: str, *, in_pool: bool, reused: bool
+) -> ServiceResult:
+    note = " [already running]" if reused else ""
+    return ServiceResult(
+        ok=True,
+        exit_code=0,
+        message=(
+            f"CLAIMED {record.device_id} by {record.owner} "
+            f"(ttl {record.ttl_sec}s){note}\nACQUIRED {target_id}"
+        ),
+        data={
+            "platform": record.platform,
+            "device_id": record.device_id,
+            "target_id": target_id,
+            "owner": record.owner,
+            "ttl_sec": record.ttl_sec,
+            "in_pool": in_pool,
+            "reused": reused,
+        },
     )
 
 
@@ -393,8 +460,16 @@ def acquire_device(
     match_workspace: bool = True,
     self_owners: set[str] | None = None,
     claim_workspace: str | None = None,
+    wait_sec: float = 0.0,
+    reuse_booted: bool = False,
     on_log: Callable[[str], None] | None = None,
 ) -> ServiceResult:
+    """Lease one device: reserve it under the lock, then boot it outside.
+
+    The reservation is a lease in state ``booting``. It holds the device and
+    its place under the caps, so other sessions never wait for the lock while
+    a device boots, and it names who was booting if this process dies.
+    """
     adapter = adapters.get(platform)
     if adapter is None:
         return ServiceResult(
@@ -412,193 +487,332 @@ def acquire_device(
         if on_log is not None:
             on_log(line)
 
-    try:
-        with acquire_lock(cfg.lock_dir):
-            # Lightweight preflight under the lock: boot counts only, no
-            # metrics snapshot (state comes from list_available()).
-            prune_expired_claims(cfg)
-            boot_counts, unavailable, available_by_platform = (
-                _collect_boot_snapshot(adapters)
-            )
-            reasons = _preflight_reasons(
-                cfg,
-                platform,
-                counts=boot_counts,
-                unavailable=unavailable,
-                free_pct=free_pct_fn(),
-            )
-            if reasons:
-                return ServiceResult(
-                    ok=False,
-                    exit_code=1,
-                    message="BLOCKED: " + "; ".join(reasons),
-                    data={"reasons": reasons},
-                )
-
-            pools = load_pools(cfg)
-            pool_ids = pools.get(platform, [])
-            target_available = available_by_platform[platform]
-            booted_ids = {
-                d.device_id for d in target_available if d.state == "Booted"
-            }
-
-            if device_id is not None:
-                available = {d.device_id: d for d in target_available}
-                target_dev = available.get(device_id)
-                if target_dev is None:
-                    return ServiceResult(
-                        ok=False,
-                        exit_code=2,
-                        message=f"Unknown {platform} device: {device_id}",
-                    )
-                if target_dev.device_id in booted_ids or target_dev.state == "Booted":
-                    return ServiceResult(
-                        ok=False,
-                        exit_code=1,
-                        message=f"BLOCKED: {target_dev.device_id} is already booted.",
-                    )
-                in_pool = target_dev.device_id in set(pool_ids)
-                if not in_pool and not allow_non_pool:
-                    return ServiceResult(
-                        ok=False,
-                        exit_code=1,
-                        message=(
-                            f"BLOCKED: {target_dev.device_id} is not in the {platform} pool. "
-                            "Add it to the pool first or confirm non-pool boot."
-                        ),
-                        data={"requires_non_pool_confirm": True},
-                    )
-                existing_owner = resolve_device_owner(
+    started = time.monotonic()
+    failures: list[str] = []
+    failed_ids: set[str] = set()
+    said_waiting = ""
+    while True:
+        try:
+            with acquire_lock(cfg.lock_dir):
+                outcome = _reserve_device(
                     cfg,
-                    adapter,
-                    target_dev.device_id,
-                    check_app=False,
+                    adapters,
+                    platform,
+                    ttl_sec,
+                    owner,
+                    free_pct_fn,
+                    device_id=device_id,
+                    allow_non_pool=allow_non_pool,
                     match_workspace=match_workspace,
                     self_owners=self_owners,
+                    claim_workspace=claim_workspace,
+                    reuse_booted=reuse_booted,
+                    exclude=failed_ids,
+                    emit=_emit,
                 )
-                if existing_owner is not None and not existing_owner.is_self:
-                    return ServiceResult(
-                        ok=False,
-                        exit_code=1,
-                        message=(
-                            f"BLOCKED: {target_dev.device_id} is owned by "
-                            f"{existing_owner.display()}."
-                        ),
-                        data={"owner": _owner_to_dict(existing_owner)},
-                    )
-                if not in_pool:
-                    _emit(f"Preparing non-pool {platform} device {target_dev.device_id}...")
-                    adapter.prepare_pool_device(target_dev.device_id)
-                _emit(f"Booting {platform} device {target_dev.device_id}...")
-                target_id = adapter.boot_and_slim(target_dev.device_id)
-                ancestors = capture_ancestors()
-                with state_lock(cfg.config_dir):
-                    record = write_claim(
-                        cfg,
-                        device_id=target_dev.device_id,
-                        platform=platform,
-                        owner=owner,
-                        ttl_sec=ttl_sec,
-                        workspace=claim_workspace,
-                        ancestors=ancestors,
-                    )
-                _record_acquire_event(cfg, record, ancestors)
-                return ServiceResult(
-                    ok=True,
-                    exit_code=0,
-                    message=(
-                        f"CLAIMED {target_dev.device_id} by {record.owner} "
-                        f"(ttl {record.ttl_sec}s)\nACQUIRED {target_id}"
-                    ),
-                    data={
-                        "platform": platform,
-                        "device_id": target_dev.device_id,
-                        "target_id": target_id,
-                        "owner": record.owner,
-                        "ttl_sec": record.ttl_sec,
-                        "in_pool": in_pool,
-                    },
-                )
+        except LockTimeoutError as exc:
+            outcome = ServiceResult(
+                ok=False,
+                exit_code=1,
+                message=str(exc),
+                data={"code": "lock_timeout", "retryable": True},
+            )
+        except _TOOL_ERRORS as exc:
+            return ServiceResult(ok=False, exit_code=1, message=f"ERROR: {exc}")
 
-            if not pool_ids:
-                return ServiceResult(
-                    ok=False,
-                    exit_code=1,
-                    message=(
-                        f"No {platform} pool yet. "
-                        f"Run: mobpool init --platform {platform}"
-                    ),
-                )
+        if isinstance(outcome, _Reservation):
+            result = _boot_reserved(cfg, adapter, outcome, ttl_sec, _emit)
+            if result.ok:
+                return result
+            failures.append(result.message)
+            failed_ids.add(outcome.record.device_id)
+            if device_id is not None or len(failures) >= MAX_BOOT_ATTEMPTS:
+                return _boot_failure(failures)
+            _emit(f"SKIP {outcome.record.device_id}: {result.message}")
+            continue
 
-            skipped: list[str] = []
-            for candidate_id in pool_ids:
-                if candidate_id in booted_ids:
-                    continue
-                existing_owner = resolve_device_owner(
-                    cfg,
-                    adapter,
-                    candidate_id,
-                    check_app=False,
-                    match_workspace=match_workspace,
-                    self_owners=self_owners,
-                )
-                if existing_owner is not None:
-                    _emit(f"SKIP {candidate_id}: owned by {existing_owner.display()}.")
-                    skipped.append(candidate_id)
-                    continue
+        if outcome.ok:
+            return outcome
+        budget = wait_sec
+        if outcome.data.get("code") == "starting":
+            budget = max(budget, _START_GRACE_SEC)
+        remaining = budget - (time.monotonic() - started)
+        if not outcome.data.get("retryable") or remaining <= 0:
+            return _boot_failure(failures) if failures else outcome
+        if outcome.message != said_waiting:
+            said_waiting = outcome.message
+            _emit(f"WAIT up to {int(remaining)}s: {outcome.message}")
+        time.sleep(min(_WAIT_POLL_SEC, remaining))
 
-                _emit(f"Booting {platform} pool device {candidate_id}...")
-                target_id = adapter.boot_and_slim(candidate_id)
-                ancestors = capture_ancestors()
-                with state_lock(cfg.config_dir):
-                    record = write_claim(
-                        cfg,
-                        device_id=candidate_id,
-                        platform=platform,
-                        owner=owner,
-                        ttl_sec=ttl_sec,
-                        workspace=claim_workspace,
-                        ancestors=ancestors,
-                    )
-                _record_acquire_event(cfg, record, ancestors)
-                return ServiceResult(
-                    ok=True,
-                    exit_code=0,
-                    message=(
-                        f"CLAIMED {candidate_id} by {record.owner} "
-                        f"(ttl {record.ttl_sec}s)\nACQUIRED {target_id}"
-                    ),
-                    data={
-                        "platform": platform,
-                        "device_id": candidate_id,
-                        "target_id": target_id,
-                        "owner": record.owner,
-                        "ttl_sec": record.ttl_sec,
-                        "in_pool": True,
-                    },
-                )
 
-            if skipped:
-                return ServiceResult(
-                    ok=False,
-                    exit_code=1,
-                    message=(
-                        "BLOCKED: every free pool device is owned by another session "
-                        f"({', '.join(skipped)})."
-                    ),
-                )
+def _boot_failure(failures: list[str]) -> ServiceResult:
+    return ServiceResult(
+        ok=False,
+        exit_code=1,
+        message="ERROR: " + "; ".join(failures),
+        data={"code": "boot_failed", "retryable": False, "failures": failures},
+    )
+
+
+def _reserve_device(
+    cfg: MobpoolConfig,
+    adapters: dict[str, PlatformAdapter],
+    platform: str,
+    ttl_sec: int | None,
+    owner: str | None,
+    free_pct_fn: Callable[[], int | None],
+    *,
+    device_id: str | None,
+    allow_non_pool: bool,
+    match_workspace: bool,
+    self_owners: set[str] | None,
+    claim_workspace: str | None,
+    reuse_booted: bool,
+    exclude: set[str],
+    emit: Callable[[str], None],
+) -> _Reservation | ServiceResult:
+    """Pick a device while holding the acquire lock.
+
+    Returns a finished lease for a device that is already running, a
+    reservation for one that has to boot, or the reason there is none.
+    """
+    adapter = adapters[platform]
+    prune_expired_claims(cfg)
+    counts, unavailable, available = _collect_boot_snapshot(adapters)
+    devices = {dev.device_id: dev for dev in available[platform]}
+    pool_ids = load_pools(cfg).get(platform, [])
+
+    def _owner_of(candidate_id: str) -> OwnerInfo | None:
+        return resolve_device_owner(
+            cfg,
+            adapter,
+            candidate_id,
+            check_app=False,
+            match_workspace=match_workspace,
+            self_owners=self_owners,
+        )
+
+    if device_id is not None:
+        target = devices.get(device_id)
+        if target is None:
+            return ServiceResult(
+                ok=False, exit_code=2, message=f"Unknown {platform} device: {device_id}"
+            )
+        if target.state != "Shutdown":
+            return _blocked("device_busy", f"{device_id} is already booted.")
+        if device_id not in pool_ids and not allow_non_pool:
+            return _blocked(
+                "not_in_pool",
+                f"{device_id} is not in the {platform} pool. "
+                "Add it to the pool first or confirm non-pool boot.",
+                retryable=False,
+                requires_non_pool_confirm=True,
+            )
+        holder = _owner_of(device_id)
+        if holder is not None and not holder.is_self:
+            return _blocked(
+                "device_busy",
+                f"{device_id} is owned by {holder.display()}.",
+                owner=_owner_to_dict(holder),
+            )
+        candidates = [device_id]
+    else:
+        if not pool_ids:
             return ServiceResult(
                 ok=False,
                 exit_code=1,
                 message=(
-                    f"BLOCKED: every {platform} pool device is already booted. "
-                    "Reuse one you own, or wait."
+                    f"No {platform} pool yet. Run: mobpool init --platform {platform}"
                 ),
             )
-    except LockTimeoutError as exc:
-        return ServiceResult(ok=False, exit_code=1, message=str(exc))
-    except RuntimeError as exc:
-        return ServiceResult(ok=False, exit_code=1, message=f"ERROR: {exc}")
+        candidates = [item for item in pool_ids if item not in exclude]
+
+    # A running device needs no new slot and no more memory, so it comes
+    # before the caps are looked at.
+    kept: list[str] = []
+    for candidate_id in candidates:
+        dev = devices.get(candidate_id)
+        if dev is None or dev.state != "Booted":
+            continue
+        refusal = reuse_refusal(cfg, adapter, candidate_id, explicit=reuse_booted)
+        if refusal is not None:
+            kept.append(f"{candidate_id}: {refusal}")
+            continue
+        ancestors = capture_ancestors()
+        with state_lock(cfg.config_dir):
+            record = write_claim(
+                cfg,
+                device_id=candidate_id,
+                platform=platform,
+                owner=owner,
+                ttl_sec=ttl_sec,
+                workspace=claim_workspace,
+                ancestors=ancestors,
+            )
+        _record_lease_event(cfg, EVENT_ACQUIRE, record, ancestors, reused=True)
+        return _acquired(record, dev.target_id, in_pool=True, reused=True)
+
+    booting = booting_claims(cfg)
+    for claim in booting:
+        listed = next(
+            (d for d in available.get(claim.platform, []) if d.device_id == claim.device_id),
+            None,
+        )
+        if listed is None or listed.state not in _RUNNING_STATES:
+            counts[claim.platform] = counts.get(claim.platform, 0) + 1
+    reasons = _preflight_reasons(
+        cfg,
+        platform,
+        counts=counts,
+        unavailable=unavailable,
+        free_pct=free_pct_fn(),
+    )
+    if reasons:
+        detail = f" Running pool devices left alone: {'; '.join(kept)}." if kept else ""
+        return _blocked("no_capacity", "; ".join(reasons) + detail, reasons=reasons)
+    if len(booting) >= cfg.starts_at_once:
+        names = ", ".join(f"{item.device_id} by {item.owner}" for item in booting)
+        return _blocked("starting", f"another device is starting ({names}).")
+
+    skipped: list[str] = []
+    for candidate_id in candidates:
+        dev = devices.get(candidate_id)
+        if dev is None:
+            emit(f"SKIP {candidate_id}: no longer installed.")
+            continue
+        if dev.state != "Shutdown":
+            continue
+        holder = _owner_of(candidate_id)
+        if holder is not None and device_id is None:
+            emit(f"SKIP {candidate_id}: owned by {holder.display()}.")
+            skipped.append(candidate_id)
+            continue
+        ancestors = capture_ancestors()
+        with state_lock(cfg.config_dir):
+            record = write_claim(
+                cfg,
+                device_id=candidate_id,
+                platform=platform,
+                owner=owner,
+                ttl_sec=_booting_ttl(cfg, platform),
+                workspace=claim_workspace,
+                ancestors=ancestors,
+                state=STATE_BOOTING,
+            )
+        _record_lease_event(cfg, EVENT_BOOT_START, record, ancestors)
+        return _Reservation(record, ancestors, in_pool=candidate_id in pool_ids)
+
+    if skipped:
+        return _blocked(
+            "no_device",
+            "every free pool device is owned by another session "
+            f"({', '.join(skipped)}).",
+        )
+    if kept:
+        return _blocked(
+            "no_device",
+            f"every {platform} pool device is already booted. Reuse one you own, "
+            f"wait, or pass --reuse-booted for one nobody uses. ({'; '.join(kept)})",
+        )
+    return _blocked(
+        "no_device", f"no {platform} pool device can be booted.", retryable=False
+    )
+
+
+def _booting_ttl(cfg: MobpoolConfig, platform: str) -> int:
+    """Longer than any boot can take; a dead booter ends it at once anyway."""
+    timeout = (
+        cfg.ios_boot_timeout_sec if platform == "ios" else cfg.android_boot_timeout_sec
+    )
+    return 2 * timeout + 240
+
+
+def _boot_reserved(
+    cfg: MobpoolConfig,
+    adapter: PlatformAdapter,
+    reservation: _Reservation,
+    ttl_sec: int | None,
+    emit: Callable[[str], None],
+) -> ServiceResult:
+    record = reservation.record
+    device_id = record.device_id
+    try:
+        if not reservation.in_pool:
+            emit(f"Preparing non-pool {record.platform} device {device_id}...")
+            adapter.prepare_pool_device(device_id)
+        kind = "pool device" if reservation.in_pool else "device"
+        emit(f"Booting {record.platform} {kind} {device_id}...")
+        target_id = adapter.boot_and_slim(device_id)
+        with state_lock(cfg.config_dir):
+            lease = activate_claim(
+                cfg,
+                device_id,
+                record.lease_id,
+                cfg.default_ttl_sec if ttl_sec is None else max(60, int(ttl_sec)),
+            )
+    except BaseException as exc:
+        _abort_boot(cfg, adapter, record, exc)
+        if isinstance(exc, _TOOL_ERRORS):
+            return ServiceResult(ok=False, exit_code=1, message=str(exc))
+        raise
+    if lease is None:
+        return ServiceResult(
+            ok=False,
+            exit_code=1,
+            message=f"{device_id} was taken over while it was booting; left as it is",
+        )
+    _record_lease_event(cfg, EVENT_ACQUIRE, lease, reservation.ancestors)
+    return _acquired(lease, target_id, in_pool=reservation.in_pool, reused=False)
+
+
+def _abort_boot(
+    cfg: MobpoolConfig,
+    adapter: PlatformAdapter,
+    record: ClaimRecord,
+    cause: BaseException,
+) -> None:
+    """Undo a failed boot: stop the device we started, then let go of it.
+
+    Only while the reservation is still ours, and without touching apps or
+    data. The device was off when we reserved it.
+    """
+
+    def _is_ours() -> bool:
+        current = read_active_claim(cfg, record.device_id)
+        return current is not None and current.lease_id == record.lease_id
+
+    stopped = False
+    if _is_ours():
+        try:
+            stopped = bool(adapter.release_device(record.device_id, keep_apps=True))
+        except _TOOL_ERRORS:
+            stopped = False
+        try:
+            with state_lock(cfg.config_dir):
+                if _is_ours():
+                    remove_claim(cfg, record.device_id)
+        except LockTimeoutError:
+            pass  # The reservation ends by itself once this process is gone.
+    append_event(
+        cfg,
+        EVENT_BOOT_FAIL,
+        device_id=record.device_id,
+        platform=record.platform,
+        owner=record.owner,
+        workspace=record.workspace,
+        lease_id=record.lease_id,
+        reason=str(cause) or type(cause).__name__,
+        stopped=stopped,
+    )
+
+
+def _booting_result(device_id: str) -> ServiceResult:
+    return ServiceResult(
+        ok=False,
+        exit_code=1,
+        message=f"BLOCKED: {device_id} is still booting; wait for its acquire to finish.",
+        data={"code": "booting", "retryable": True},
+    )
 
 
 def renew_device(
@@ -636,6 +850,8 @@ def renew_device(
                     ),
                     data={"requires_force": True, "owner": _owner_to_dict(owner)},
                 )
+            if owner is not None and owner.state == STATE_BOOTING:
+                return _booting_result(canonical_id)
             record = renew_claim(cfg, canonical_id, ttl_sec=ttl_sec)
     except LockTimeoutError as exc:
         return ServiceResult(ok=False, exit_code=1, message=str(exc))
@@ -716,6 +932,13 @@ def release_device(
             data={"requires_force": True, "owner": _owner_to_dict(owner)},
         )
 
+    if (
+        owner is not None
+        and owner.state == STATE_BOOTING
+        and not (force or force_env)
+    ):
+        return _booting_result(canonical_id)
+
     ok = adapter.release_device(canonical_id, keep_apps=keep_apps)
     if not ok:
         return ServiceResult(
@@ -792,6 +1015,12 @@ def slim_device(
             ),
             data={"requires_force": True, "owner": _owner_to_dict(owner)},
         )
+    if (
+        owner is not None
+        and owner.state == STATE_BOOTING
+        and not (force or force_env)
+    ):
+        return _booting_result(canonical_id)
     try:
         output = adapter.slim_device(canonical_id)
         return ServiceResult(
