@@ -13,10 +13,14 @@ import time
 from typing import Callable
 import uuid
 
-from mobpool.config import MobpoolConfig
+from mobpool.config import AUTO_SESSION_PREFIX, MobpoolConfig
 from mobpool.events import EVENT_EXPIRE, append_event
 from mobpool.lock import LockTimeoutError, state_lock
-from mobpool.procs import AncestorProcess, current_boot_session
+from mobpool.procs import (
+    AncestorProcess,
+    current_boot_session,
+    separate_process_alive,
+)
 
 STATE_ACTIVE = "active"
 STATE_BOOTING = "booting"
@@ -42,6 +46,9 @@ class ClaimRecord:
     boot_session: str = ""
     # The mobpool process doing the boot; only meaningful while booting.
     booting_pid: int = 0
+    # MOBPOOL_OWNER of the session, as opposed to the label of this lease.
+    owner_label: str = ""
+    request_id: str = ""
 
     def ended(self, now: float) -> bool:
         """Whether this lease no longer protects its device.
@@ -82,6 +89,8 @@ class ClaimRecord:
             "lease_id": self.lease_id,
             "boot_session": self.boot_session,
             "booting_pid": self.booting_pid,
+            "owner_label": self.owner_label,
+            "request_id": self.request_id,
         }
 
     @classmethod
@@ -108,6 +117,8 @@ class ClaimRecord:
             lease_id=str(data.get("lease_id", "") or ""),
             boot_session=str(data.get("boot_session", "") or ""),
             booting_pid=int(data.get("booting_pid", 0) or 0),
+            owner_label=str(data.get("owner_label", "") or ""),
+            request_id=str(data.get("request_id", "") or ""),
         )
 
 
@@ -192,6 +203,42 @@ def _atomic_write_json(target: Path, data: dict[str, object]) -> None:
         raise
 
 
+def lease_ttl(cfg: MobpoolConfig, ttl_sec: int | None) -> int:
+    """The TTL a lease gets: at least a minute, at most ``max_ttl_sec``."""
+    wanted = cfg.default_ttl_sec if ttl_sec is None else int(ttl_sec)
+    return min(max(60, wanted), cfg.max_ttl_sec)
+
+
+def current_session(cfg: MobpoolConfig) -> str:
+    return os.environ.get("MOBPOOL_SESSION", "").strip() or cfg.session
+
+
+def _is_own_lease(cfg: MobpoolConfig, record: ClaimRecord) -> bool:
+    """Whether the calling session is the one that holds this lease.
+
+    A session id decides when both sides have one. An id taken from the agent
+    runtime changes when a conversation is resumed, so such a mismatch only
+    counts while the other session's own process still runs. Without ids the
+    owner labels and then the workspace decide.
+    """
+    mine = current_session(cfg)
+    theirs = record.session
+    if mine and theirs:
+        if mine == theirs:
+            return True
+        detected = AUTO_SESSION_PREFIX
+        if not mine.startswith(detected) and not theirs.startswith(detected):
+            return False
+        if separate_process_alive(record.ancestors):
+            return False
+    if cfg.owner_label:
+        if record.owner == cfg.owner_label:
+            return True
+        if record.owner_label and record.owner_label != cfg.owner_label:
+            return False
+    return _workspace_matches(cfg, record.workspace)
+
+
 def write_claim(
     cfg: MobpoolConfig,
     device_id: str,
@@ -203,13 +250,14 @@ def write_claim(
     session: str | None = None,
     ancestors: tuple[AncestorProcess, ...] | None = None,
     state: str = STATE_ACTIVE,
+    request_id: str = "",
 ) -> ClaimRecord:
     current = time.time() if now is None else now
-    ttl = cfg.default_ttl_sec if ttl_sec is None else max(60, int(ttl_sec))
+    ttl = lease_ttl(cfg, ttl_sec)
     label = (owner or "").strip() or _default_owner_label(cfg)
     resolved_workspace = str(cfg.workspace) if workspace is None else workspace
     if session is None:
-        session = os.environ.get("MOBPOOL_SESSION", "")
+        session = current_session(cfg)
     record = ClaimRecord(
         device_id=device_id,
         platform=platform,
@@ -225,6 +273,8 @@ def write_claim(
         lease_id=uuid.uuid4().hex,
         boot_session=current_boot_session(),
         booting_pid=os.getpid() if state == STATE_BOOTING else 0,
+        owner_label=cfg.owner_label,
+        request_id=request_id,
     )
     target = claim_path(cfg, device_id)
     _atomic_write_json(target, record.to_dict())
@@ -290,8 +340,8 @@ def activate_claim(
     return updated
 
 
-def booting_claims(cfg: MobpoolConfig, now: float | None = None) -> list[ClaimRecord]:
-    """Every reservation whose device is being booted right now."""
+def active_claims(cfg: MobpoolConfig, now: float | None = None) -> list[ClaimRecord]:
+    """Every lease that protects a device right now, reservations included."""
     current = time.time() if now is None else now
     found: list[ClaimRecord] = []
     for path in cfg.claims_dir.glob("*.json"):
@@ -299,9 +349,14 @@ def booting_claims(cfg: MobpoolConfig, now: float | None = None) -> list[ClaimRe
             record = ClaimRecord.from_dict(json.loads(path.read_text(encoding="utf-8")))
         except Exception:
             continue
-        if record.state == STATE_BOOTING and not record.ended(current):
+        if not record.ended(current):
             found.append(record)
     return found
+
+
+def booting_claims(cfg: MobpoolConfig, now: float | None = None) -> list[ClaimRecord]:
+    """Every reservation whose device is being booted right now."""
+    return [item for item in active_claims(cfg, now) if item.state == STATE_BOOTING]
 
 
 def renew_claim(
@@ -314,7 +369,7 @@ def renew_claim(
     if existing is None:
         return None
     current = time.time() if now is None else now
-    ttl = existing.ttl_sec if ttl_sec is None else max(60, int(ttl_sec))
+    ttl = lease_ttl(cfg, existing.ttl_sec if ttl_sec is None else ttl_sec)
     updated = replace(
         existing, updated_at=current, expires_at=current + ttl, ttl_sec=ttl
     )
@@ -462,14 +517,14 @@ def resolve_owner(
 
     record = read_active_claim(cfg, device_id, now=current)
     if record is not None:
-        owner_match = (
-            record.owner in self_owners
-            if self_owners is not None
-            else (bool(cfg.owner_label) and record.owner == cfg.owner_label)
-        )
-        is_self = owner_match or (
-            match_workspace and _workspace_matches(cfg, record.workspace)
-        )
+        if self_owners is not None or not match_workspace:
+            is_self = (
+                record.owner in self_owners
+                if self_owners is not None
+                else bool(cfg.owner_label) and record.owner == cfg.owner_label
+            ) or (match_workspace and _workspace_matches(cfg, record.workspace))
+        else:
+            is_self = _is_own_lease(cfg, record)
         return OwnerInfo(
             source="mobpool",
             label=record.owner,

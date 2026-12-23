@@ -227,6 +227,24 @@ def capture_ancestors(
     return tuple(chain)
 
 
+def separate_process_alive(
+    ancestors: tuple[AncestorProcess, ...],
+    table: Mapping[int, ProcessRow] | None = None,
+    own: tuple[AncestorProcess, ...] | None = None,
+) -> bool:
+    """Whether a recorded process that is not above us is still running.
+
+    Processes shared with the caller, such as the terminal or the app both
+    sessions run in, say nothing about the other session.
+    """
+    rows = table if table is not None else read_process_table()
+    mine = {item.pid for item in (capture_ancestors(rows) if own is None else own)}
+    alive, _total = alive_ancestors(
+        [item for item in ancestors if item.pid not in mine], rows
+    )
+    return alive > 0
+
+
 def alive_ancestors(
     ancestors: tuple[AncestorProcess, ...] | list[AncestorProcess],
     table: Mapping[int, ProcessRow] | None = None,

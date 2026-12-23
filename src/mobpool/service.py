@@ -13,7 +13,9 @@ from mobpool.claims import (
     STATE_BOOTING,
     OwnerInfo,
     activate_claim,
+    active_claims,
     booting_claims,
+    lease_ttl,
     prune_expired_claims,
     read_active_claim,
     remove_claim,
@@ -47,6 +49,23 @@ class ServiceResult:
     exit_code: int
     message: str
     data: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def code(self) -> str:
+        """Stable name of the outcome, for programs."""
+        default = "ok" if self.ok else ("invalid_request" if self.exit_code == 2 else "failed")
+        return str(self.data.get("code", default))
+
+    def to_dict(self) -> dict[str, Any]:
+        """The ``--json`` shape shared by every command."""
+        return {
+            "retryable": False,
+            **self.data,
+            "ok": self.ok,
+            "code": self.code,
+            "exit_code": self.exit_code,
+            "message": self.message,
+        }
 
 
 def default_adapters(cfg: MobpoolConfig) -> dict[str, PlatformAdapter]:
@@ -130,6 +149,7 @@ def collect_audit(
     rows: list[dict[str, object]] = []
     counts: dict[str, int] = {"ios": 0, "android": 0}
     unavailable: dict[str, str] = {}
+    stopped_leases: list[dict[str, object]] = []
 
     for plat in platforms_for(platform_sel):
         adapter = adapters[plat]
@@ -139,6 +159,19 @@ def collect_audit(
             continue
         booted = adapter.list_booted()
         counts[plat] = len(booted)
+        running = {dev.device_id for dev in booted}
+        stopped_leases.extend(
+            {
+                "platform": plat,
+                "device_id": claim.device_id,
+                "owner": claim.owner,
+                "expires_in_sec": claim.remaining_sec(),
+            }
+            for claim in active_claims(cfg)
+            if claim.platform == plat
+            and claim.state != STATE_BOOTING
+            and claim.device_id not in running
+        )
         pool_set = set(pools.get(plat, []))
         for dev in booted:
             owner = resolve_device_owner(
@@ -179,6 +212,7 @@ def collect_audit(
 
     return {
         "devices": rows,
+        "stopped_leases": stopped_leases,
         "counts": counts,
         "total_booted": sum(counts.values()),
         "caps": {
@@ -364,7 +398,7 @@ def init_pools(
                     pools[plat] = picks
                 save_pools(cfg, pools)
         except LockTimeoutError as exc:
-            return ServiceResult(ok=False, exit_code=1, message=str(exc))
+            return _lock_timeout(exc)
         _emit(f"Pool config: {cfg.pool_file}")
         return ServiceResult(
             ok=True,
@@ -377,7 +411,7 @@ def init_pools(
         ok=False,
         exit_code=1,
         message="\n".join(messages) or "No pool devices updated.",
-        data={"updated": {}},
+        data={"code": "no_device", "updated": {}},
     )
 
 
@@ -415,6 +449,21 @@ class _Reservation:
     in_pool: bool
 
 
+def _lock_timeout(exc: LockTimeoutError) -> ServiceResult:
+    return ServiceResult(
+        ok=False,
+        exit_code=1,
+        message=str(exc),
+        data={"code": "lock_timeout", "retryable": True},
+    )
+
+
+def _tool_error(exc: Exception) -> ServiceResult:
+    return ServiceResult(
+        ok=False, exit_code=1, message=f"ERROR: {exc}", data={"code": "tool_failed"}
+    )
+
+
 def _blocked(code: str, message: str, *, retryable: bool = True, **data: Any) -> ServiceResult:
     return ServiceResult(
         ok=False,
@@ -425,9 +474,15 @@ def _blocked(code: str, message: str, *, retryable: bool = True, **data: Any) ->
 
 
 def _acquired(
-    record: ClaimRecord, target_id: str, *, in_pool: bool, reused: bool
+    record: ClaimRecord,
+    target_id: str,
+    *,
+    in_pool: bool,
+    reused: bool,
+    repeated: bool = False,
 ) -> ServiceResult:
-    note = " [already running]" if reused else ""
+    notes = {"already running": reused, "same request": repeated}
+    note = "".join(f" [{text}]" for text, applies in notes.items() if applies)
     return ServiceResult(
         ok=True,
         exit_code=0,
@@ -443,6 +498,9 @@ def _acquired(
             "ttl_sec": record.ttl_sec,
             "in_pool": in_pool,
             "reused": reused,
+            "repeated": repeated,
+            "expires_at": record.expires_at,
+            "lease_id": record.lease_id,
         },
     )
 
@@ -462,6 +520,7 @@ def acquire_device(
     claim_workspace: str | None = None,
     wait_sec: float = 0.0,
     reuse_booted: bool = False,
+    request_id: str = "",
     on_log: Callable[[str], None] | None = None,
 ) -> ServiceResult:
     """Lease one device: reserve it under the lock, then boot it outside.
@@ -481,6 +540,7 @@ def acquire_device(
             ok=False,
             exit_code=2,
             message=f"BLOCKED: {platform} backend unavailable ({reason}).",
+            data={"code": "unavailable"},
         )
 
     def _emit(line: str) -> None:
@@ -507,18 +567,14 @@ def acquire_device(
                     self_owners=self_owners,
                     claim_workspace=claim_workspace,
                     reuse_booted=reuse_booted,
+                    request_id=request_id,
                     exclude=failed_ids,
                     emit=_emit,
                 )
         except LockTimeoutError as exc:
-            outcome = ServiceResult(
-                ok=False,
-                exit_code=1,
-                message=str(exc),
-                data={"code": "lock_timeout", "retryable": True},
-            )
+            outcome = _lock_timeout(exc)
         except _TOOL_ERRORS as exc:
-            return ServiceResult(ok=False, exit_code=1, message=f"ERROR: {exc}")
+            return _tool_error(exc)
 
         if isinstance(outcome, _Reservation):
             result = _boot_reserved(cfg, adapter, outcome, ttl_sec, _emit)
@@ -568,6 +624,7 @@ def _reserve_device(
     self_owners: set[str] | None,
     claim_workspace: str | None,
     reuse_booted: bool,
+    request_id: str,
     exclude: set[str],
     emit: Callable[[str], None],
 ) -> _Reservation | ServiceResult:
@@ -581,6 +638,11 @@ def _reserve_device(
     counts, unavailable, available = _collect_boot_snapshot(adapters)
     devices = {dev.device_id: dev for dev in available[platform]}
     pool_ids = load_pools(cfg).get(platform, [])
+
+    if request_id:
+        earlier = _earlier_request(cfg, request_id, platform, devices, pool_ids)
+        if earlier is not None:
+            return earlier
 
     def _owner_of(candidate_id: str) -> OwnerInfo | None:
         return resolve_device_owner(
@@ -596,7 +658,8 @@ def _reserve_device(
         target = devices.get(device_id)
         if target is None:
             return ServiceResult(
-                ok=False, exit_code=2, message=f"Unknown {platform} device: {device_id}"
+                ok=False, exit_code=2, message=f"Unknown {platform} device: {device_id}",
+                data={"code": "unknown_device"},
             )
         if target.state != "Shutdown":
             return _blocked("device_busy", f"{device_id} is already booted.")
@@ -624,6 +687,7 @@ def _reserve_device(
                 message=(
                     f"No {platform} pool yet. Run: mobpool init --platform {platform}"
                 ),
+                data={"code": "no_pool"},
             )
         candidates = [item for item in pool_ids if item not in exclude]
 
@@ -648,6 +712,7 @@ def _reserve_device(
                 ttl_sec=ttl_sec,
                 workspace=claim_workspace,
                 ancestors=ancestors,
+                request_id=request_id,
             )
         _record_lease_event(cfg, EVENT_ACQUIRE, record, ancestors, reused=True)
         return _acquired(record, dev.target_id, in_pool=True, reused=True)
@@ -698,6 +763,7 @@ def _reserve_device(
                 workspace=claim_workspace,
                 ancestors=ancestors,
                 state=STATE_BOOTING,
+                request_id=request_id,
             )
         _record_lease_event(cfg, EVENT_BOOT_START, record, ancestors)
         return _Reservation(record, ancestors, in_pool=candidate_id in pool_ids)
@@ -716,6 +782,57 @@ def _reserve_device(
         )
     return _blocked(
         "no_device", f"no {platform} pool device can be booted.", retryable=False
+    )
+
+
+def _earlier_request(
+    cfg: MobpoolConfig,
+    request_id: str,
+    platform: str,
+    devices: dict[str, DeviceInfo],
+    pool_ids: list[str],
+) -> ServiceResult | None:
+    """The answer an acquire with this request id already got, if any.
+
+    An agent that lost the reply can repeat the command without ending up
+    with a second device.
+    """
+    for claim in active_claims(cfg):
+        if claim.request_id != request_id:
+            continue
+        if claim.platform != platform:
+            return _blocked(
+                "request_id_conflict",
+                f"request id {request_id} already leased {claim.platform} device "
+                f"{claim.device_id}.",
+                retryable=False,
+            )
+        if claim.state == STATE_BOOTING:
+            return _blocked(
+                "starting", f"request {request_id} is still booting {claim.device_id}."
+            )
+        dev = devices.get(claim.device_id)
+        if dev is None or dev.state != "Booted":
+            return _stopped_result(claim.device_id)
+        return _acquired(
+            claim,
+            dev.target_id,
+            in_pool=claim.device_id in pool_ids,
+            reused=True,
+            repeated=True,
+        )
+    return None
+
+
+def _stopped_result(device_id: str) -> ServiceResult:
+    return ServiceResult(
+        ok=False,
+        exit_code=1,
+        message=(
+            f"BLOCKED: {device_id} is leased but no longer running. "
+            f"Run: mobpool release {device_id}, then acquire again."
+        ),
+        data={"code": "device_stopped", "device_id": device_id},
     )
 
 
@@ -748,7 +865,7 @@ def _boot_reserved(
                 cfg,
                 device_id,
                 record.lease_id,
-                cfg.default_ttl_sec if ttl_sec is None else max(60, int(ttl_sec)),
+                lease_ttl(cfg, ttl_sec),
             )
     except BaseException as exc:
         _abort_boot(cfg, adapter, record, exc)
@@ -848,13 +965,20 @@ def renew_device(
                         f"BLOCKED: {canonical_id} is owned by {owner.display()}. "
                         "Renew it from the session that acquired it."
                     ),
-                    data={"requires_force": True, "owner": _owner_to_dict(owner)},
+                    data={"code": "not_owner", "requires_force": True, "owner": _owner_to_dict(owner)},
                 )
             if owner is not None and owner.state == STATE_BOOTING:
                 return _booting_result(canonical_id)
+            if (
+                dev is not None
+                and dev.state == "Shutdown"
+                and read_active_claim(cfg, canonical_id) is not None
+            ):
+                # Extending it would hide that the device is gone.
+                return _stopped_result(canonical_id)
             record = renew_claim(cfg, canonical_id, ttl_sec=ttl_sec)
     except LockTimeoutError as exc:
-        return ServiceResult(ok=False, exit_code=1, message=str(exc))
+        return _lock_timeout(exc)
     if record is None:
         append_event(
             cfg,
@@ -866,6 +990,7 @@ def renew_device(
             ok=False,
             exit_code=1,
             message=f"No active claim found for {canonical_id}.",
+            data={"code": "no_lease"},
         )
     remaining = record.remaining_sec()
     append_event(
@@ -909,7 +1034,8 @@ def release_device(
     adapter, dev = find_device_by_id(adapters, device_or_runtime_id)
     if adapter is None:
         return ServiceResult(
-            ok=False, exit_code=2, message=f"Unknown device: {device_or_runtime_id}"
+            ok=False, exit_code=2, message=f"Unknown device: {device_or_runtime_id}",
+            data={"code": "unknown_device"},
         )
     canonical_id = dev.device_id if dev else device_or_runtime_id
     force_env = os.environ.get("MOBPOOL_FORCE_RELEASE", "0") == "1"
@@ -929,7 +1055,7 @@ def release_device(
                 f"BLOCKED: {canonical_id} is owned by {owner.display()}. "
                 "Let that session release it (or pass --force)."
             ),
-            data={"requires_force": True, "owner": _owner_to_dict(owner)},
+            data={"code": "not_owner", "requires_force": True, "owner": _owner_to_dict(owner)},
         )
 
     if (
@@ -939,12 +1065,16 @@ def release_device(
     ):
         return _booting_result(canonical_id)
 
-    ok = adapter.release_device(canonical_id, keep_apps=keep_apps)
+    # A device that is already off has nothing to clean or shut down.
+    ok = (dev is not None and dev.state == "Shutdown") or adapter.release_device(
+        canonical_id, keep_apps=keep_apps
+    )
     if not ok:
         return ServiceResult(
             ok=False,
             exit_code=1,
             message=f"ERROR: failed to shut down {canonical_id}.",
+            data={"code": "tool_failed"},
         )
     try:
         with state_lock(cfg.config_dir):
@@ -992,7 +1122,8 @@ def slim_device(
     )
     if adapter is None:
         return ServiceResult(
-            ok=False, exit_code=2, message=f"Unknown device: {device_or_runtime_id}"
+            ok=False, exit_code=2, message=f"Unknown device: {device_or_runtime_id}",
+            data={"code": "unknown_device"},
         )
     canonical_id = dev.device_id if dev else device_or_runtime_id
     is_booted = dev is not None and dev.state == "Booted"
@@ -1013,7 +1144,7 @@ def slim_device(
                 f"BLOCKED: {canonical_id} is owned by {owner.display()}. "
                 "Slimming may boot or reboot the device (pass --force to override)."
             ),
-            data={"requires_force": True, "owner": _owner_to_dict(owner)},
+            data={"code": "not_owner", "requires_force": True, "owner": _owner_to_dict(owner)},
         )
     if (
         owner is not None
@@ -1030,4 +1161,4 @@ def slim_device(
             data={"device_id": canonical_id, "platform": adapter.platform},
         )
     except RuntimeError as exc:
-        return ServiceResult(ok=False, exit_code=1, message=f"ERROR: {exc}")
+        return _tool_error(exc)
