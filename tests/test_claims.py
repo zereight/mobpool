@@ -43,6 +43,9 @@ def make_cfg(
         legacy_sg_pool_file=root / "sg-pool",
         events_file=events_file,
         stale_after_min=stale_after_min,
+        # The machine running the tests must not decide their outcome.
+        pressure_block="off",
+        min_free_disk_gb=0,
     )
 
 

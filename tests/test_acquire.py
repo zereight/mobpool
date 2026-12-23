@@ -256,7 +256,9 @@ class TestWaiting(AcquireCase):
                 parse_duration(bad)
 
 
-class TestReuse(AcquireCase):
+class DeadSessionCase(AcquireCase):
+    """One running pool device whose last lease may be long over."""
+
     def setUp(self) -> None:
         super().setUp()
         self.pool(state="Booted")
@@ -284,6 +286,8 @@ class TestReuse(AcquireCase):
         row = read_process_table().get(pid)
         return row.start_time if row else 1.0
 
+
+class TestReuse(DeadSessionCase):
     def test_device_of_a_dead_session_is_taken_back_even_at_the_cap(self) -> None:
         self.lease_event()
         cfg = replace(self.cfg, ios_cap=1, total_cap=1)

@@ -97,6 +97,31 @@ def _resolve_str(name: str, file_cfg: dict[str, Any], key: str, default: str) ->
     return default
 
 
+def _resolve_choice(
+    name: str, file_cfg: dict[str, Any], key: str, choices: tuple[str, ...]
+) -> str:
+    """One of ``choices``; the first is the default."""
+    value = _resolve_str(name, file_cfg, key, choices[0]).lower()
+    if value in choices:
+        return value
+    _warn(f"ignoring invalid {key}={value!r}: expected one of {', '.join(choices)}.")
+    return choices[0]
+
+
+def _resolve_float(name: str, file_cfg: dict[str, Any], key: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip() or file_cfg.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = -1.0
+    if not 0 < value < 1024:
+        _warn(f"ignoring invalid {key}={raw!r}: expected a size in GB; using {default}.")
+        return default
+    return value
+
+
 @dataclass(frozen=True)
 class MobpoolConfig:
     config_dir: Path
@@ -123,6 +148,14 @@ class MobpoolConfig:
     ios_boot_timeout_sec: int = 120
     android_boot_timeout_sec: int = 120
     max_ttl_sec: int = 43200
+    pressure_block: str = "warning"
+    min_free_disk_gb: int = 4
+    # The budget is off while nothing is reserved; the device sizes are
+    # estimates of a running device, not measurements.
+    reserve_memory_gb: int = 0
+    ios_device_gb: float = 3.0
+    android_device_gb: float = 4.0
+    owner_cap: int = 0
     # Which agent session is calling; see current_session().
     session: str = ""
 
@@ -205,6 +238,25 @@ def load_config() -> MobpoolConfig:
             7 * 86400,
         ),
         session=detect_session(),
+        pressure_block=_resolve_choice(
+            "MOBPOOL_PRESSURE_BLOCK",
+            file_cfg,
+            "pressure_block",
+            ("warning", "critical", "off"),
+        ),
+        min_free_disk_gb=_resolve_int(
+            "MOBPOOL_MIN_FREE_DISK_GB", file_cfg, "min_free_disk_gb", 4
+        ),
+        reserve_memory_gb=_resolve_int(
+            "MOBPOOL_RESERVE_MEMORY_GB", file_cfg, "reserve_memory_gb", 0
+        ),
+        ios_device_gb=_resolve_float(
+            "MOBPOOL_IOS_DEVICE_GB", file_cfg, "ios_device_gb", 3.0
+        ),
+        android_device_gb=_resolve_float(
+            "MOBPOOL_ANDROID_DEVICE_GB", file_cfg, "android_device_gb", 4.0
+        ),
+        owner_cap=_resolve_int("MOBPOOL_OWNER_CAP", file_cfg, "owner_cap", 0),
         starts_at_once=_clamp(
             "starts_at_once",
             _resolve_int("MOBPOOL_STARTS_AT_ONCE", file_cfg, "starts_at_once", 1),

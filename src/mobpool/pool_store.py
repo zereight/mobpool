@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-import tempfile
 
 from mobpool.config import MobpoolConfig
+from mobpool.jsonfile import write_json
 
 
 def _read_legacy_sim_guard_pool(path: Path) -> list[str]:
@@ -41,29 +40,8 @@ def load_pools(cfg: MobpoolConfig) -> dict[str, list[str]]:
 
 
 def save_pools(cfg: MobpoolConfig, pools: dict[str, list[str]]) -> None:
-    cfg.pool_file.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "ios": list(dict.fromkeys(pools.get("ios", []))),
         "android": list(dict.fromkeys(pools.get("android", []))),
     }
-    raw = json.dumps(payload, indent=2) + "\n"
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=cfg.pool_file.parent,
-            prefix=f".{cfg.pool_file.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = fh.name
-            fh.write(raw)
-        os.replace(tmp_path, cfg.pool_file)
-    except Exception:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
+    write_json(cfg.pool_file, payload)
