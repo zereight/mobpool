@@ -34,6 +34,12 @@ mobpool stale                                  # read-only report of pool device
 mobpool slim <id> [--force]                    # apply slim profile (blocks foreign-owned devices without --force)
 ```
 
+If the task needs a certain kind of device, add `--os <version>`, `--form phone|tablet|foldable` or `--tag <tag>` to `acquire` or `run`; `mobpool tag` lists the pool. `no_match` means the pool has none: tell the user, do not retry.
+
+On iOS, add `--keep push` (or `photos`, `links`, ...) when the feature under test needs a service that slimming turns off.
+
+If `mobpool` behaves oddly, run `mobpool doctor` and show the user what it finds; do not apply its fixes on your own.
+
 If the user names a prepared device, lease a throwaway copy with `--clone-of <device>` on `acquire` or `run`; `release` deletes the copy. Never delete simulators or AVDs yourself.
 
 Add `--json` to any command for one JSON object. Retry only when `retryable` is true; otherwise act on `code` or tell the user.

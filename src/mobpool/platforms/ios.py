@@ -11,6 +11,11 @@ from mobpool.config import MobpoolConfig
 from mobpool.platforms.base import DeviceInfo, DeviceListError, find_tool
 from mobpool.procs import process_start_time
 
+# From this version on, repeating `simslim auto` does not reboot the device.
+_AUTO_SINCE = (0, 19, 0)
+# Names people use for what simslim files under another category.
+_KEEP_ALIASES = {"push": "store", "links": "web"}
+
 
 def find_simslim() -> str | None:
     """Locate simslim on PATH or in standard Homebrew dirs (Finder PATH)."""
@@ -150,9 +155,24 @@ class IOSAdapter:
                         state=str(dev.get("state", "Shutdown")),
                         os_version=os_ver,
                         runtime_id=udid,
+                        form=(
+                            "tablet"
+                            if "iPad" in str(dev.get("deviceTypeIdentifier", ""))
+                            else "phone"
+                        ),
+                        os_key=os_ver,
                     )
                 )
         return result
+
+    def missing_reason(self, device_id: str) -> str:
+        """Why simctl knows a device but does not offer it, such as no runtime."""
+        devices = self._simctl_json().get("devices")
+        for group in devices.values() if isinstance(devices, dict) else ():
+            for dev in group:
+                if dev.get("udid") == device_id:
+                    return str(dev.get("availabilityError") or "not available")
+        return ""
 
     def list_all_with_metrics(self) -> list[DeviceInfo]:
         available = self.list_available()
@@ -198,16 +218,61 @@ class IOSAdapter:
             return []
         return select_ios_pool_candidates(devs_map, count=count, owned_ids=owned_ids)
 
+    def boot_refusal(self) -> str | None:
+        """Why no boot can work with the current settings, or None."""
+        if self.cfg.ios_slim_mode != "auto":
+            return None
+        done = subprocess.run(
+            [self._simslim_cmd(), "version"], capture_output=True, text=True, timeout=10
+        )
+        found = re.search(r"(\d+)\.(\d+)\.(\d+)", done.stdout)
+        if found and tuple(int(part) for part in found.groups()) >= _AUTO_SINCE:
+            return None
+        return (
+            f"ios_slim_mode=auto needs simslim {'.'.join(map(str, _AUTO_SINCE))} or newer, "
+            f"found {found.group(0) if found else 'an unknown version'} "
+            "(brew upgrade simslim)"
+        )
+
+    def resolve_keep(self, names: tuple[str, ...]) -> tuple[str, ...]:
+        """simslim's names for the services an acquire wants to keep."""
+        done = subprocess.run(
+            [self._simslim_cmd(), "profiles", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        try:
+            profiles = json.loads(done.stdout)
+            groups = [str(item["id"]) for item in profiles]
+            labels = {str(label) for item in profiles for label in item["labels"]}
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError(f"simslim profiles failed: {exc}") from exc
+        wanted = tuple(dict.fromkeys(_KEEP_ALIASES.get(name, name) for name in names))
+        for name in wanted:
+            if name not in groups and name not in labels:
+                raise ValueError(
+                    f"unknown service {name!r}; choose from "
+                    f"{', '.join(sorted([*_KEEP_ALIASES, *groups]))} or a daemon's label"
+                )
+        return wanted
+
+    def _profile(self, keep: tuple[str, ...] = ()) -> list[str]:
+        """The services that stay on, as simslim options."""
+        labels = [name for name in keep if "." in name]
+        groups = [name for name in keep if "." not in name]
+        base = self.cfg.simslim_except
+        extra = [name for name in groups if name not in base.split(",")]
+        options = ["--except", ",".join([*([base] if base else []), *extra])]
+        return [*options, "--keep", ",".join(labels)] if labels else options
+
+    def _slim_command(self, device_id: str, keep: tuple[str, ...] = ()) -> list[str]:
+        mode = self.cfg.ios_slim_mode
+        return [self._simslim_cmd(), mode, device_id, *self._profile(keep)]
+
     def prepare_pool_device(self, device_id: str) -> None:
         subprocess.run(
-            [
-                self._simslim_cmd(),
-                "on",
-                device_id,
-                "--except",
-                self.cfg.simslim_except,
-                "--preserve-boot-state",
-            ],
+            [*self._slim_command(device_id), "--preserve-boot-state"],
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -215,12 +280,16 @@ class IOSAdapter:
         )
 
     def slim_device(
-        self, device_id: str, *, preserve_boot_state: bool | None = None
+        self,
+        device_id: str,
+        *,
+        preserve_boot_state: bool | None = None,
+        keep: tuple[str, ...] = (),
     ) -> str:
         if preserve_boot_state is None:
             state = self._device_state(device_id)
             preserve_boot_state = state is not None and state != "Booted"
-        cmd = [self._simslim_cmd(), "on", device_id, "--except", self.cfg.simslim_except]
+        cmd = self._slim_command(device_id, keep)
         if preserve_boot_state:
             cmd.append("--preserve-boot-state")
         proc = subprocess.run(
@@ -230,10 +299,19 @@ class IOSAdapter:
             timeout=self.cfg.ios_boot_timeout_sec,
         )
         if proc.returncode != 0:
-            raise RuntimeError(proc.stderr.strip() or f"simslim on failed for {device_id}")
+            raise RuntimeError(proc.stderr.strip() or f"simslim {cmd[1]} failed for {device_id}")
         return proc.stdout.strip() or f"slimmed {device_id}"
 
-    def boot_and_slim(self, device_id: str) -> str:
+    def boot_and_slim(self, device_id: str, keep: tuple[str, ...] = ()) -> str:
+        """Boot with the usual services off, except the ones in ``keep``.
+
+        The next boot compares with its own profile again, so what one lease
+        kept on does not stay on for the next.
+        """
+        if self.cfg.ios_slim_mode == "auto":
+            # Boots the device itself, and only once if it is set up already.
+            self.slim_device(device_id, preserve_boot_state=False, keep=keep)
+            return device_id
         boot = subprocess.run(
             [self._simslim_cmd(), "boot", device_id],
             capture_output=True,
@@ -243,13 +321,13 @@ class IOSAdapter:
         if boot.returncode != 0:
             raise RuntimeError(boot.stderr.strip() or f"simslim boot failed for {device_id}")
         verify = subprocess.run(
-            [self._simslim_cmd(), "verify", device_id, "--except", self.cfg.simslim_except],
+            [self._simslim_cmd(), "verify", device_id, *self._profile(keep)],
             capture_output=True,
             text=True,
             timeout=60,
         )
         if verify.returncode != 0:
-            self.slim_device(device_id, preserve_boot_state=False)
+            self.slim_device(device_id, preserve_boot_state=False, keep=keep)
         return device_id
 
     def release_device(self, device_id: str, keep_apps: bool = False) -> bool:

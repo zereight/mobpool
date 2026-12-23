@@ -46,6 +46,10 @@ class DeviceInfo:
     processes: int = 0
     cpu_pct: float = 0.0
     slim_status: str = ""
+    # What an acquire can ask for: "phone", "tablet" or "foldable", and the
+    # version `--os` compares with (iOS version, Android API level).
+    form: str = ""
+    os_key: str = ""
 
     @property
     def target_id(self) -> str:
@@ -82,3 +86,6 @@ class PlatformAdapter(Protocol):
     #   app_running_state(device_id) -> bool | None   None = could not tell
     #   started_at(device_id) -> float | None         None = could not tell
     #   is_ready(device_id) -> bool
+    #   boot_refusal() -> str | None                  why no boot can work
+    #   resolve_keep(names) -> tuple[str, ...]        raises ValueError
+    #   missing_reason(device_id) -> str              why it is not listed

@@ -250,8 +250,11 @@ class TestWaiting(AcquireCase):
         self.assertLess(time.monotonic() - begun, 5)
 
     def test_duration_format(self) -> None:
-        self.assertEqual([parse_duration(t) for t in ("90", "90s", "5m", "1h")], [90, 90, 300, 3600])
-        for bad in ("", "-5", "5 m", "1d"):
+        self.assertEqual(
+            [parse_duration(t) for t in ("90", "90s", "5m", "1h", "7d")],
+            [90, 90, 300, 3600, 604800],
+        )
+        for bad in ("", "-5", "5 m", "1w"):
             with self.assertRaises(argparse.ArgumentTypeError):
                 parse_duration(bad)
 

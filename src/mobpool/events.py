@@ -30,6 +30,7 @@ EVENT_RENEW_MISS = "renew_miss"
 EVENT_RELEASE = "release"
 EVENT_EXPIRE = "expire"
 EVENT_STALE_SEEN = "stale_seen"
+EVENT_REFUSED = "refused"
 
 EVENT_NAMES: tuple[str, ...] = (
     EVENT_BOOT_START,
@@ -40,6 +41,7 @@ EVENT_NAMES: tuple[str, ...] = (
     EVENT_RELEASE,
     EVENT_EXPIRE,
     EVENT_STALE_SEEN,
+    EVENT_REFUSED,
 )
 
 

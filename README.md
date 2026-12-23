@@ -217,13 +217,17 @@ sequenceDiagram
 | `mobpool init` | `--platform ios\|android\|all`, `--count N`, `--json` | Picks unowned devices (preferring plain `iOS-X-Y` runtimes), applies slimming, and saves pool to `~/.config/mobpool/pools.json` |
 | `mobpool audit` | `--platform ios\|android\|all`, `--json` | Lists booted devices, RAM/CPU usage, slim status, active owners, and Mac free memory % |
 | `mobpool preflight` | `--platform ios\|android`, `--json` | Runs audit and exits non-zero if platform cap, total cap, or Mac memory floor would be exceeded |
-| `mobpool acquire` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL`, `--wait TIME`, `--reuse-booted`, `--priority N`, `--clone-of DEVICE`, `--request-id ID`, `--json` | Takes back a running pool device whose session died, or reserves a free one under the lock, checks caps/memory, boots it slim, and writes a TTL lease ([details](#how-acquire-picks-a-device)) |
-| `mobpool run -- <command>` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL`, `--wait TIME`, `--reuse-booted`, `--priority N`, `--clone-of DEVICE`, `--keep-apps`, `--allow-sleep` | Leases a device, runs the command on it, renews the lease meanwhile and releases the device at the end ([details](#a-device-for-one-command-mobpool-run)) |
+| `mobpool acquire` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL`, `--wait TIME`, `--reuse-booted`, `--priority N`, `--clone-of DEVICE`, `--os VERSION`, `--form FORM`, `--tag TAG`, `--keep NAMES`, `--request-id ID`, `--json` | Takes back a running pool device whose session died, or reserves a free one under the lock, checks caps/memory, boots it slim, and writes a TTL lease ([details](#how-acquire-picks-a-device)) |
+| `mobpool run -- <command>` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL`, `--wait TIME`, `--reuse-booted`, `--priority N`, `--clone-of DEVICE`, `--os VERSION`, `--form FORM`, `--tag TAG`, `--keep NAMES`, `--keep-apps`, `--allow-sleep` | Leases a device, runs the command on it, renews the lease meanwhile and releases the device at the end ([details](#a-device-for-one-command-mobpool-run)) |
 | `mobpool renew <id>` | `--ttl SEC`, `--force`, `--json` | Extends an active TTL lease (heartbeat) by UDID, AVD name, or `emulator-XXXX` serial; refuses leases owned by another session unless `--force` |
 | `mobpool release <id>` | `--keep-apps`, `--force`, `--json` | Refuses to kill non-self owned devices unless `--force`; cleans user apps, shuts down, and removes lease |
 | `mobpool owners` | `--platform ios\|android\|all`, `--json` | Lists all currently claimed devices and their resolved owner source |
 | `mobpool stale` | `--platform ios\|android\|all`, `--json`, `--apply`, `--clean` | Reports booted pool devices whose lease expired and whose recorded session processes are gone. Read-only unless `--apply` is given, which shuts those candidates down |
 | `mobpool clones` | `--prune`, `--include-kept`, `--json` | Lists the copies made by `--clone-of`; `--prune` deletes those no lease uses |
+| `mobpool tag [<id> <tag>...]` | `--remove TAG`, `--json` | Adds tags to a device or removes them; without arguments lists the pool with OS, form and tags ([details](#asking-for-a-kind-of-device)) |
+| `mobpool doctor` | `--platform ios\|android\|all`, `--json` | Finds what does not fit together (tools, settings, pool, leases, copies) and prints the fix. Changes nothing; exits `1` when something is broken |
+| `mobpool stats` | `--platform ios\|android\|all`, `--since TIME`, `--json` | Leases, wait and boot times (p50/p90), failed boots and refusals of the last 7 days |
+| `mobpool config list` / `check` | `--json` | Shows every setting and whether it comes from the environment, the file or the default; `check` exits `1` on invalid values and unknown keys |
 | `mobpool drain` | `--reason TEXT`, `--json` | Stops handing out devices, for example before maintenance; running leases, `renew` and `release` go on |
 | `mobpool resume` | `--json` | Hands out devices again |
 | `mobpool slim <id>` | `--platform ios\|android`, `--force`, `--json` | Applies the slimming profile (`simslim on` / `avdslim on`); blocks non-self owned devices unless `--force` |
@@ -238,9 +242,26 @@ Every command except `run` takes `--json` and prints one object to stdout; progr
 {"ok": false, "code": "no_capacity", "retryable": true, "exit_code": 1, "message": "BLOCKED: ios cap reached (2/2 booted)", "reasons": ["ios cap reached (2/2 booted)"]}
 ```
 
-`retryable` is true when the same command can work later without anyone changing anything. `audit`, `stale` and `owners` print their report instead. Codes: `ok`, `no_capacity`, `starting`, `queued`, `draining`, `owner_limit`, `no_device`, `lock_timeout`, `booting` (these are retryable), `no_pool`, `not_owner`, `no_lease`, `device_stopped`, `boot_failed`, `tool_failed`, `request_id_conflict`, `unknown_device`, `unavailable`, `invalid_request`, `failed`.
+`retryable` is true when the same command can work later without anyone changing anything. `audit`, `stale` and `owners` print their report instead. Codes: `ok`, `no_capacity`, `starting`, `queued`, `draining`, `owner_limit`, `no_device`, `lock_timeout`, `booting` (these are retryable), `no_pool`, `no_match`, `invalid_config`, `problems_found`, `not_owner`, `no_lease`, `device_stopped`, `boot_failed`, `tool_failed`, `request_id_conflict`, `unknown_device`, `unavailable`, `invalid_request`, `failed`.
 
 `acquire --request-id ID` makes a repeat safe: while the lease of the first call lasts, the same ID returns the same device instead of a second one.
+
+### Asking for a Kind of Device
+
+```bash
+mobpool tag                                         # the pool with OS, form and tags
+mobpool tag <id> ci payment                         # add tags; --remove TAG takes one off
+mobpool acquire --platform ios --os 27.2 --form phone --tag ci
+mobpool acquire --platform ios --keep push,photos   # services slimming normally turns off
+```
+
+- `--os` compares the iOS version or, on Android, the API level. `27` also accepts `27.2`.
+- `--form` is `phone`, `tablet` or `foldable` (foldables are recognised on Android only). Watches and TVs have no form.
+- `--tag` can be repeated; the device needs every tag. Tags only choose: a request without `--tag` may still get a tagged device.
+- If no pool device fits, the answer is `no_match` at once, even with `--wait`. A request that waits for one kind of device does not hold up others.
+- `--keep` (iOS) takes `simslim` categories (`simslim profiles`), `push`, `links` or a daemon's label. It needs a fresh boot, so running devices are not reused for it. The next boot goes back to the usual profile.
+
+**Services on demand.** With `ios_slim_mode` set to `auto`, simulators boot with [`simslim auto`](https://github.com/mobai-app/simslim#services-on-demand-ios): a service that slimming turned off starts when an installed app first asks for it, and stops when idle. It needs `simslim` 0.19.0 and iOS 18.5 or newer. The first call to a heavy service can take 10 to 25 seconds, so try your app with it before you switch.
 
 ### A Device for One Command (`mobpool run`)
 
@@ -274,7 +295,7 @@ mobpool clones --prune    # delete what a killed session left behind
 2. **A free pool device** is reserved first and booted afterwards. The reservation shows as `(booting)` in `audit` and `owners`, counts towards the caps, and ends by itself if the booting process dies. `MOBPOOL_STARTS_AT_ONCE` says how many devices may boot at the same time.
 3. **If a boot fails or times out**, the device is shut down (apps and data stay) and the next pool device is tried, at most three.
 
-`--wait 5m` keeps trying while the caps, the memory floor, another boot or busy devices stand in the way (`90s`, `5m`, `1h`; plain numbers are seconds). Without it `acquire` answers at once, except that it queues up to 10 seconds behind another boot.
+`--wait 5m` keeps trying while the caps, the memory floor, another boot or busy devices stand in the way (`90s`, `5m`, `1h`, `1d`; plain numbers are seconds). Without it `acquire` answers at once, except that it queues up to 10 seconds behind another boot.
 
 Waiting requests for a platform are served in order: highest `--priority` first (default 0), then the oldest. Each full minute of waiting adds 100, so a low priority delays a request but never starves it. A request without `--wait` does not pass waiting ones either. A request held back only by its own `MOBPOOL_OWNER_CAP` lets the others pass.
 
@@ -298,8 +319,11 @@ A lease file only says "who owns this device right now"; when it expires the fil
 | `release` | A device was released (records whether `--force` was used) |
 | `expire` | An expired lease file was deleted; carries the full deleted lease and the observation time |
 | `stale_seen` | `mobpool stale` judged a device; records the verdict (`candidate` or `keep`) with its reason |
+| `refused` | An `acquire` or `run` got no device; records the code and how long it waited |
 
 The `acquire` event stores the ancestor processes (pid, process start time, command) of the `mobpool` process, up to but not including `launchd`. A recorded pid only counts as alive when the pid *and* its start time match, so a reused pid is never mistaken for the original process.
+
+`acquire` events also hold the device's OS, `waited_sec` and, after a boot, `boot_sec`. `mobpool stats` reads them; leases from before these fields existed count as leases but not in the times.
 
 A newly created event log is private (`0600`), because it names workspaces and processes. An existing log keeps the permissions it already has.
 
@@ -373,13 +397,17 @@ The web dashboard (`mobpool gui`) and the macOS app were removed after `v0.1.0`;
 | `MOBPOOL_CLAIM_TTL` | `default_ttl_sec` | `3600` | Default lease duration in seconds |
 | `MOBPOOL_OWNER` | `owner_label` | workspace basename | Default owner label written into new leases |
 | `MOBPOOL_ANDROID_FLAGS` | `android_flags` | `-no-audio -no-boot-anim -gpu host -no-snapshot-save` | Lightweight Android emulator boot flags |
+| `MOBPOOL_IOS_SLIM_MODE` | `ios_slim_mode` | `on` | `auto` starts slimmed services when an app asks for them ([details](#asking-for-a-kind-of-device)) |
+| `MOBPOOL_NOTIFY` | `notify` | `off` | `macos` shows a notification when a request waits long or memory is too low to boot |
+| `MOBPOOL_NOTIFY_WEBHOOK` | `notify_webhook` | unset | URL that gets the same notices as JSON (`event`, `platform`, `text`; no owner or folder) |
+| `MOBPOOL_NOTIFY_WAIT_MIN` | `notify_wait_min` | `5` | Minutes a request waits before a notice; each kind is sent at most once per 10 minutes |
 | `SIMSLIM_EXCEPT` | `simslim_except` | `store,web` | `simslim` daemon categories kept enabled on iOS |
 | `MOBPOOL_APP_ID` | `app_id` | unset | Bundle/package ID treated as an active owner while running |
 | `MOBPOOL_WORKTREE_CLAIMS_DIR` | `worktree_claims_dir` | unset | Directory of `<device_id>/owner` external worktree claim files (also checks `RB_CLAIMS`) |
 | `MOBPOOL_FORCE_RELEASE` | — | `0` | Set `1` to bypass non-self owner protection on `release` |
 | `MOBPOOL_MAX_TTL` | `max_ttl_sec` | `43200` | Longest TTL a lease or renewal may get; more is cut to this |
 | `MOBPOOL_SESSION` | — | detected | Session id written into new leases and the event log; [decides who holds a lease](#ownership--safety-model) |
-| `MOBPOOL_EVENTS_FILE` | — | `<config_dir>/events.jsonl` | Append-only JSONL log of lease events (`boot_start`, `boot_fail`, `acquire`, `renew`, `renew_miss`, `release`, `expire`, `stale_seen`) |
+| `MOBPOOL_EVENTS_FILE` | — | `<config_dir>/events.jsonl` | Append-only JSONL log of lease events (`boot_start`, `boot_fail`, `acquire`, `renew`, `renew_miss`, `release`, `expire`, `stale_seen`, `refused`) |
 | `MOBPOOL_STALE_AFTER_MIN` | `stale_after_min` | `60` | Minutes a lease must have been expired before `mobpool stale` may call a device a candidate (and `acquire` may take it back) |
 | `MOBPOOL_STARTS_AT_ONCE` | `starts_at_once` | `1` | Devices that may boot at the same time (1-4) |
 | `MOBPOOL_IOS_BOOT_TIMEOUT` | `ios_boot_timeout_sec` | `120` | Seconds one iOS boot step may take (30-900) |
@@ -431,6 +459,10 @@ mobpool/
 │   ├── queue.py                 # Who waits for a device and who is next
 │   ├── drain.py                 # Maintenance switch
 │   ├── runner.py                # `mobpool run`
+│   ├── selection.py             # OS, form and tag matching
+│   ├── doctor.py                # `mobpool doctor`
+│   ├── stats.py                 # `mobpool stats`
+│   ├── notify.py                # Optional macOS notifications & webhook
 │   ├── jsonfile.py              # Atomic JSON writes & pid check
 │   ├── pool_store.py            # Pool persistence (~/.config/mobpool/pools.json)
 │   ├── clones.py                # Registry and deletion rules for --clone-of copies
