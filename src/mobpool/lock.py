@@ -12,19 +12,11 @@ import time
 from typing import Iterator
 import uuid
 
+from mobpool.jsonfile import pid_alive
+
 
 class LockTimeoutError(RuntimeError):
     """Raised when another mobpool acquire holds the lock past the timeout."""
-
-
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
 
 
 def _is_stale(lock_dir: Path, stale_after_sec: float, now: float) -> bool:
@@ -39,7 +31,7 @@ def _is_stale(lock_dir: Path, stale_after_sec: float, now: float) -> bool:
             return age > stale_after_sec
         except OSError:
             return False
-    if pid and not _pid_alive(pid):
+    if pid and not pid_alive(pid):
         return True
     if created and (now - created) > stale_after_sec:
         return True

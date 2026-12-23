@@ -15,6 +15,7 @@ from mobpool.claims import (
     activate_claim,
     active_claims,
     booting_claims,
+    is_own_lease,
     lease_ttl,
     prune_expired_claims,
     read_active_claim,
@@ -33,6 +34,8 @@ from mobpool.events import (
     EVENT_RENEW_MISS,
     append_event,
 )
+from mobpool.drain import drain_reason
+from mobpool.host import HostRoom, read_host_room, room_reasons
 from mobpool.lock import LockTimeoutError, acquire_lock, state_lock
 from mobpool.memory import mac_free_memory_pct
 from mobpool.platforms.android import AndroidAdapter
@@ -40,7 +43,8 @@ from mobpool.platforms.base import DeviceInfo, PlatformAdapter
 from mobpool.platforms.ios import IOSAdapter
 from mobpool.pool_store import load_pools, save_pools
 from mobpool.procs import AncestorProcess, capture_ancestors
-from mobpool.stale import reuse_refusal
+from mobpool.queue import Ticket, new_ticket, next_before, remove_ticket, waiting, write_ticket
+from mobpool.stale import VERDICT_CANDIDATE, StaleRow, reuse_refusal
 
 
 @dataclass(frozen=True)
@@ -223,6 +227,12 @@ def collect_audit(
         "pools": pools,
         "free_memory_pct": free_pct_fn(),
         "min_free_pct": cfg.min_free_pct,
+        "host": read_host_room().to_dict(),
+        "draining": drain_reason(cfg),
+        "waiting": [
+            {"platform": item.platform, "owner": item.owner, "since": item.since}
+            for item in waiting(cfg)
+        ],
         "unavailable": unavailable,
     }
 
@@ -234,6 +244,7 @@ def _preflight_reasons(
     counts: dict[str, int],
     unavailable: dict[str, str],
     free_pct: int | None,
+    room: HostRoom,
 ) -> list[str]:
     reasons: list[str] = []
     if platform in unavailable:
@@ -254,8 +265,7 @@ def _preflight_reasons(
         reasons.append(
             f"Mac free memory {free_pct}% is below floor {cfg.min_free_pct}%"
         )
-
-    return reasons
+    return reasons + room_reasons(cfg, room, platform, counts)
 
 
 def evaluate_preflight_report(
@@ -276,7 +286,11 @@ def evaluate_preflight_report(
         counts=counts,
         unavailable={str(key): str(value) for key, value in unavailable.items()},
         free_pct=free_pct if isinstance(free_pct, int) else None,  # type: ignore[arg-type]
+        room=read_host_room(),
     )
+    draining = report.get("draining")
+    if draining:
+        reasons.append(f"draining: {draining}")
     return len(reasons) == 0, reasons
 
 
@@ -287,6 +301,13 @@ MAX_BOOT_ATTEMPTS = 3
 # How long an acquire without --wait still queues behind another boot.
 _START_GRACE_SEC = 10.0
 _WAIT_POLL_SEC = 2.0
+# Refusals that pass quickly, so even an acquire without --wait sits them out.
+_SHORT_WAITS = frozenset({"starting", "queued"})
+# Refusals that would hit any other waiter too. A waiter held back by
+# something else lets the ones behind it pass.
+_SHARED_WAITS = frozenset(
+    {"no_capacity", "starting", "queued", "no_device", "draining", "lock_timeout"}
+)
 _TOOL_ERRORS = (RuntimeError, OSError, subprocess.SubprocessError)
 
 
@@ -521,6 +542,7 @@ def acquire_device(
     wait_sec: float = 0.0,
     reuse_booted: bool = False,
     request_id: str = "",
+    priority: int = 0,
     on_log: Callable[[str], None] | None = None,
 ) -> ServiceResult:
     """Lease one device: reserve it under the lock, then boot it outside.
@@ -551,54 +573,62 @@ def acquire_device(
     failures: list[str] = []
     failed_ids: set[str] = set()
     said_waiting = ""
-    while True:
-        try:
-            with acquire_lock(cfg.lock_dir):
-                outcome = _reserve_device(
-                    cfg,
-                    adapters,
-                    platform,
-                    ttl_sec,
-                    owner,
-                    free_pct_fn,
-                    device_id=device_id,
-                    allow_non_pool=allow_non_pool,
-                    match_workspace=match_workspace,
-                    self_owners=self_owners,
-                    claim_workspace=claim_workspace,
-                    reuse_booted=reuse_booted,
-                    request_id=request_id,
-                    exclude=failed_ids,
-                    emit=_emit,
-                )
-        except LockTimeoutError as exc:
-            outcome = _lock_timeout(exc)
-        except _TOOL_ERRORS as exc:
-            return _tool_error(exc)
+    ticket = new_ticket(platform, (owner or "").strip() or cfg.owner_label, priority)
+    try:
+        while True:
+            try:
+                with acquire_lock(cfg.lock_dir):
+                    outcome = _reserve_device(
+                        cfg,
+                        adapters,
+                        platform,
+                        ttl_sec,
+                        owner,
+                        free_pct_fn,
+                        device_id=device_id,
+                        allow_non_pool=allow_non_pool,
+                        match_workspace=match_workspace,
+                        self_owners=self_owners,
+                        claim_workspace=claim_workspace,
+                        reuse_booted=reuse_booted,
+                        request_id=request_id,
+                        ticket=ticket,
+                        exclude=failed_ids,
+                        emit=_emit,
+                    )
+            except LockTimeoutError as exc:
+                outcome = _lock_timeout(exc)
+            except _TOOL_ERRORS as exc:
+                return _tool_error(exc)
 
-        if isinstance(outcome, _Reservation):
-            result = _boot_reserved(cfg, adapter, outcome, ttl_sec, _emit)
-            if result.ok:
-                return result
-            failures.append(result.message)
-            failed_ids.add(outcome.record.device_id)
-            if device_id is not None or len(failures) >= MAX_BOOT_ATTEMPTS:
-                return _boot_failure(failures)
-            _emit(f"SKIP {outcome.record.device_id}: {result.message}")
-            continue
+            if isinstance(outcome, _Reservation):
+                remove_ticket(cfg, ticket)
+                result = _boot_reserved(cfg, adapter, outcome, ttl_sec, _emit)
+                if result.ok:
+                    return result
+                failures.append(result.message)
+                failed_ids.add(outcome.record.device_id)
+                if device_id is not None or len(failures) >= MAX_BOOT_ATTEMPTS:
+                    return _boot_failure(failures)
+                _emit(f"SKIP {outcome.record.device_id}: {result.message}")
+                continue
 
-        if outcome.ok:
-            return outcome
-        budget = wait_sec
-        if outcome.data.get("code") == "starting":
-            budget = max(budget, _START_GRACE_SEC)
-        remaining = budget - (time.monotonic() - started)
-        if not outcome.data.get("retryable") or remaining <= 0:
-            return _boot_failure(failures) if failures else outcome
-        if outcome.message != said_waiting:
-            said_waiting = outcome.message
-            _emit(f"WAIT up to {int(remaining)}s: {outcome.message}")
-        time.sleep(min(_WAIT_POLL_SEC, remaining))
+            if outcome.ok:
+                return outcome
+            budget = wait_sec
+            if outcome.code in _SHORT_WAITS:
+                budget = max(budget, _START_GRACE_SEC)
+            remaining = budget - (time.monotonic() - started)
+            if not outcome.data.get("retryable") or remaining <= 0:
+                return _boot_failure(failures) if failures else outcome
+            if outcome.message != said_waiting:
+                said_waiting = outcome.message
+                _emit(f"WAIT up to {int(remaining)}s: {outcome.message}")
+            if wait_sec > 0:
+                write_ticket(cfg, ticket, blocking=outcome.code in _SHARED_WAITS)
+            time.sleep(min(_WAIT_POLL_SEC, remaining))
+    finally:
+        remove_ticket(cfg, ticket)
 
 
 def _boot_failure(failures: list[str]) -> ServiceResult:
@@ -625,6 +655,7 @@ def _reserve_device(
     claim_workspace: str | None,
     reuse_booted: bool,
     request_id: str,
+    ticket: Ticket,
     exclude: set[str],
     emit: Callable[[str], None],
 ) -> _Reservation | ServiceResult:
@@ -643,6 +674,23 @@ def _reserve_device(
         earlier = _earlier_request(cfg, request_id, platform, devices, pool_ids)
         if earlier is not None:
             return earlier
+
+    draining = drain_reason(cfg)
+    if draining is not None:
+        return _blocked("draining", f"no new leases for now ({draining}).")
+    if cfg.owner_cap > 0:
+        held = [item.device_id for item in active_claims(cfg) if is_own_lease(cfg, item)]
+        if len(held) >= cfg.owner_cap:
+            return _blocked(
+                "owner_limit",
+                f"you already hold {len(held)}/{cfg.owner_cap} devices "
+                f"({', '.join(held)}). Release one first.",
+            )
+    ahead = next_before(cfg, ticket)
+    if ahead is not None:
+        return _blocked(
+            "queued", f"{ahead.owner or 'another session'} is waiting for {platform} first."
+        )
 
     def _owner_of(candidate_id: str) -> OwnerInfo | None:
         return resolve_device_owner(
@@ -731,6 +779,7 @@ def _reserve_device(
         counts=counts,
         unavailable=unavailable,
         free_pct=free_pct_fn(),
+        room=read_host_room(),
     )
     if reasons:
         detail = f" Running pool devices left alone: {'; '.join(kept)}." if kept else ""
@@ -1162,3 +1211,69 @@ def slim_device(
         )
     except RuntimeError as exc:
         return _tool_error(exc)
+
+
+def reclaim_stale(
+    cfg: MobpoolConfig,
+    adapters: dict[str, PlatformAdapter],
+    rows: list[StaleRow],
+    *,
+    clean: bool = False,
+) -> list[dict[str, Any]]:
+    """Shut down the candidates of a stale report (`mobpool stale --apply`).
+
+    Each one is judged again under the acquire lock and leased for the time
+    it takes, so nobody can be handed a device that is about to go off. Apps
+    and data stay unless ``clean`` is set.
+    """
+    outcomes: list[dict[str, Any]] = []
+    for row in rows:
+        if row.verdict != VERDICT_CANDIDATE:
+            continue
+        adapter = adapters[row.platform]
+        outcome: dict[str, Any] = {
+            "platform": row.platform,
+            "device_id": row.device_id,
+            "ok": False,
+        }
+        outcomes.append(outcome)
+        try:
+            with acquire_lock(cfg.lock_dir):
+                refusal = reuse_refusal(cfg, adapter, row.device_id)
+                if refusal is not None:
+                    outcome["reason"] = refusal
+                    continue
+                with state_lock(cfg.config_dir):
+                    claim = write_claim(
+                        cfg,
+                        device_id=row.device_id,
+                        platform=row.platform,
+                        owner="stale-reclaim",
+                        ttl_sec=300,
+                    )
+            try:
+                outcome["ok"] = bool(
+                    adapter.release_device(row.device_id, keep_apps=not clean)
+                )
+            finally:
+                with state_lock(cfg.config_dir):
+                    current = read_active_claim(cfg, row.device_id)
+                    if current is not None and current.lease_id == claim.lease_id:
+                        remove_claim(cfg, row.device_id)
+        except _TOOL_ERRORS as exc:
+            outcome["reason"] = str(exc)
+            continue
+        if not outcome["ok"]:
+            outcome["reason"] = "shutdown failed"
+            continue
+        append_event(
+            cfg,
+            EVENT_RELEASE,
+            device_id=row.device_id,
+            platform=row.platform,
+            owner=row.last_owner,
+            workspace=row.last_workspace,
+            keep_apps=not clean,
+            reclaimed=True,
+        )
+    return outcomes

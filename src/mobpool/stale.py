@@ -495,13 +495,13 @@ def format_age(seconds: float | None) -> str:
 
 
 def format_stale_report(
-    rows: list[StaleRow], stale_after_min: int
+    rows: list[StaleRow], stale_after_min: int, *, read_only: bool = True
 ) -> list[str]:
     """Render the report as plain lines for the CLI."""
     counts = stale_summary(rows)
     lines = [
         (
-            f"Stale check (read-only): {counts[VERDICT_CANDIDATE]} candidate, "
+            f"Stale check{' (read-only)' if read_only else ''}: {counts[VERDICT_CANDIDATE]} candidate, "
             f"{counts[VERDICT_KEEP]} keep "
             f"(lease expired > {stale_after_min}m, no live ancestor, no owner)"
         )
@@ -532,5 +532,10 @@ def format_stale_report(
         )
     if not rows:
         lines.append("  No booted pool devices.")
-    lines.append("No device was changed; this command only reports.")
+    if read_only:
+        lines.append(
+            "No device was changed. To shut the candidates down: mobpool stale --apply"
+            if counts[VERDICT_CANDIDATE]
+            else "No device was changed; this command only reports."
+        )
     return lines

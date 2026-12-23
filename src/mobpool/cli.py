@@ -14,8 +14,11 @@ from typing import Callable, Iterator, Sequence
 
 from mobpool.claims import prune_expired_claims
 from mobpool.config import MobpoolConfig, load_config
+from mobpool.drain import clear_drain, set_drain
 from mobpool.memory import mac_free_memory_pct
 from mobpool.platforms.base import PlatformAdapter
+from mobpool.queue import PRIORITY_LIMIT
+from mobpool.runner import RUN_FAILED, run_with_device
 from mobpool.service import (
     ServiceResult,
     acquire_device,
@@ -24,6 +27,7 @@ from mobpool.service import (
     evaluate_preflight_report,
     init_pools,
     platforms_for,
+    reclaim_stale,
     release_device,
     renew_device,
     resolve_device_owner,
@@ -145,6 +149,13 @@ def _print_audit_report(
     free_pct = report["free_memory_pct"]
     free_label = f"{free_pct}%" if free_pct is not None else "unknown"
     print(f"Mac memory free: {free_label} (floor {cfg.min_free_pct}%)")
+    waiters = report["waiting"]
+    assert isinstance(waiters, list)
+    if waiters:
+        names = ", ".join(f"{w['owner'] or 'session'} ({w['platform']})" for w in waiters)
+        print(f"Waiting: {names}")
+    if report["draining"]:
+        print(f"Draining: no new leases ({report['draining']}). Run: mobpool resume")
 
 
 def cmd_preflight(
@@ -171,6 +182,15 @@ def cmd_preflight(
     else:
         print("BLOCKED: " + "; ".join(reasons))
     return 0 if ok else 1
+
+
+def parse_priority(text: str) -> int:
+    value = int(text)
+    if abs(value) > PRIORITY_LIMIT:
+        raise argparse.ArgumentTypeError(
+            f"priority must be from -{PRIORITY_LIMIT} to {PRIORITY_LIMIT}"
+        )
+    return value
 
 
 def parse_duration(text: str) -> int:
@@ -210,6 +230,7 @@ def cmd_acquire(
     wait_sec: float = 0.0,
     reuse_booted: bool = False,
     request_id: str = "",
+    priority: int = 0,
     as_json: bool = False,
 ) -> int:
     def _log(line: str) -> None:
@@ -229,9 +250,64 @@ def cmd_acquire(
             wait_sec=wait_sec,
             reuse_booted=reuse_booted,
             request_id=request_id,
+            priority=priority,
             on_log=_log,
         )
     return _finish(result, as_json)
+
+
+def cmd_run(
+    cfg: MobpoolConfig,
+    adapters: dict[str, PlatformAdapter],
+    args: argparse.Namespace,
+    command: list[str],
+    free_pct_fn: Callable[[], int | None],
+) -> int:
+    """Lease a device, run a command on it, release the device."""
+
+    def _log(line: str) -> None:
+        print(line, file=sys.stderr)
+
+    with _sigterm_as_exit():
+        lease = acquire_device(
+            cfg,
+            adapters,
+            platform=args.platform,
+            ttl_sec=args.ttl,
+            owner=args.owner,
+            free_pct_fn=free_pct_fn,
+            wait_sec=args.wait,
+            reuse_booted=args.reuse_booted,
+            priority=args.priority,
+            on_log=_log,
+        )
+    _log(lease.message)
+    if not lease.ok:
+        return RUN_FAILED
+    return run_with_device(
+        cfg,
+        adapters,
+        lease,
+        command,
+        keep_apps=args.keep_apps,
+        allow_sleep=args.allow_sleep,
+    )
+
+
+def cmd_drain(cfg: MobpoolConfig, reason: str, as_json: bool) -> int:
+    set_drain(cfg, reason)
+    return _finish(
+        ServiceResult(
+            True, 0, "DRAINING: no new leases; running ones are not touched.", {"reason": reason}
+        ),
+        as_json,
+    )
+
+
+def cmd_resume(cfg: MobpoolConfig, as_json: bool) -> int:
+    was_draining = clear_drain(cfg)
+    text = "RESUMED: new leases are allowed." if was_draining else "Not draining."
+    return _finish(ServiceResult(True, 0, text, {"was_draining": was_draining}), as_json)
 
 
 def cmd_renew(
@@ -301,29 +377,39 @@ def cmd_stale(
     adapters: dict[str, PlatformAdapter],
     platform_sel: str,
     as_json: bool,
+    apply: bool = False,
+    clean: bool = False,
 ) -> int:
-    """Report booted pool devices that look safe to shut down later.
+    """Report booted pool devices whose session died.
 
-    Read-only: no device is booted, shut down or re-claimed here.
+    Read-only unless ``apply`` is set, which shuts the candidates down.
     """
     rows = collect_stale(cfg, adapters, platform_sel)
+    applied = reclaim_stale(cfg, adapters, rows, clean=clean) if apply else []
+    status = 0 if all(item["ok"] for item in applied) else 1
     if as_json:
         print(
             json.dumps(
                 {
                     "generated_at": time.time(),
                     "stale_after_min": cfg.stale_after_min,
-                    "read_only": True,
+                    "read_only": not apply,
+                    "applied": applied,
                     "counts": stale_summary(rows),
                     "rows": [row.to_dict() for row in rows],
                 },
                 indent=2,
             )
         )
-        return 0
-    for line in format_stale_report(rows, cfg.stale_after_min):
+        return status
+    for line in format_stale_report(rows, cfg.stale_after_min, read_only=not apply):
         print(line)
-    return 0
+    for item in applied:
+        result = "SHUT DOWN" if item["ok"] else f"LEFT ALONE ({item['reason']})"
+        print(f"  {result} [{item['platform']}] {item['device_id']}")
+    if apply and not applied:
+        print("Nothing to shut down.")
+    return status
 
 
 def cmd_slim(
@@ -338,6 +424,33 @@ def cmd_slim(
         cfg, adapters, device_or_runtime_id, platform=platform, force=force
     )
     return _finish(result, as_json)
+
+
+def _add_lease_options(parser: argparse.ArgumentParser) -> None:
+    """What `acquire` and `run` have in common."""
+    parser.add_argument("--platform", choices=("ios", "android"), default="ios")
+    parser.add_argument("--ttl", type=int, default=None, help="Lease TTL in seconds.")
+    parser.add_argument("--owner", type=str, default=None, help="Owner label for this lease.")
+    parser.add_argument(
+        "--wait",
+        type=parse_duration,
+        default=0,
+        metavar="TIME",
+        help="Wait up to TIME (90s, 5m, 1h) for a free slot or device.",
+    )
+    parser.add_argument(
+        "--reuse-booted",
+        action="store_true",
+        help="Also lease a running pool device mobpool has no record of, if it shows no sign of use.",
+    )
+
+    parser.add_argument(
+        "--priority",
+        type=parse_priority,
+        default=0,
+        metavar="N",
+        help="Place among waiting requests, -1000 to 1000; waiting raises it over time.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -363,28 +476,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--platform", choices=("ios", "android"), default="ios")
 
     p_acq = sub.add_parser("acquire", help="Boot a free pool device (slim) and write a TTL lease.")
-    p_acq.add_argument("--platform", choices=("ios", "android"), default="ios")
-    p_acq.add_argument("--ttl", type=int, default=None, help="Lease TTL in seconds.")
-    p_acq.add_argument("--owner", type=str, default=None, help="Owner label for this lease.")
-    p_acq.add_argument(
-        "--wait",
-        type=parse_duration,
-        default=0,
-        metavar="TIME",
-        help="Wait up to TIME (90s, 5m, 1h) for a free slot or device.",
-    )
-    p_acq.add_argument(
-        "--reuse-booted",
-        action="store_true",
-        help="Also lease a running pool device mobpool has no record of, if it shows no sign of use.",
-    )
-
+    _add_lease_options(p_acq)
     p_acq.add_argument(
         "--request-id",
         default="",
         metavar="ID",
         help="Repeating an acquire with the same ID returns the same device while its lease lasts.",
     )
+
+    p_run = sub.add_parser(
+        "run",
+        help="Lease a device, run a command on it, then release it.",
+        usage="mobpool run [options] -- command [args...]",
+    )
+    _add_lease_options(p_run)
+    p_run.add_argument("--keep-apps", action="store_true")
+    p_run.add_argument(
+        "--allow-sleep",
+        action="store_true",
+        help="Do not keep the Mac awake while the command runs.",
+    )
+
+    p_drain = sub.add_parser("drain", help="Stop handing out devices; running leases go on.")
+    p_drain.add_argument("--reason", default="maintenance")
+    p_resume = sub.add_parser("resume", help="Hand out devices again after a drain.")
 
     p_ren = sub.add_parser("renew", help="Extend an active TTL lease (heartbeat).")
     p_ren.add_argument("device_id")
@@ -407,12 +522,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_stale = sub.add_parser(
         "stale",
-        help="Report booted pool devices whose session died (read-only).",
+        help="Report booted pool devices whose session died.",
     )
     p_stale.add_argument(
         "--platform", choices=("ios", "android", "all"), default="all"
     )
     p_stale.add_argument("--json", action="store_true", dest="as_json")
+    p_stale.add_argument(
+        "--apply",
+        action="store_true",
+        help="Shut the candidates down. Apps and data stay unless --clean is given.",
+    )
+    p_stale.add_argument(
+        "--clean",
+        action="store_true",
+        help="With --apply: also remove user apps and reset the iOS keychain.",
+    )
 
     p_slim = sub.add_parser("slim", help="Apply slimming profile to a device.")
     p_slim.add_argument("device_id")
@@ -423,7 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bypass ownership protection when slimming a booted device.",
     )
 
-    for command in (p_init, p_pre, p_acq, p_ren, p_rel, p_own, p_slim):
+    for command in (p_init, p_pre, p_acq, p_ren, p_rel, p_own, p_slim, p_drain, p_resume):
         command.add_argument(
             "--json",
             action="store_true",
@@ -441,7 +566,16 @@ def run_cli(
     free_pct_fn: Callable[[], int | None] = mac_free_memory_pct,
 ) -> int:
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    words = list(sys.argv[1:] if argv is None else argv)
+    run_command: list[str] = []
+    if words[:1] == ["run"] and "--" in words:
+        split = words.index("--")
+        words, run_command = words[:split], words[split + 1 :]
+    args = parser.parse_args(words)
+    if args.command == "run" and not run_command:
+        parser.error("run needs a command: mobpool run [options] -- command [args...]")
+    if args.command == "stale" and args.clean and not args.apply:
+        parser.error("--clean needs --apply")
     config = cfg or load_config()
     resolved_adapters = adapters or default_adapters(config)
 
@@ -467,8 +601,15 @@ def run_cli(
             wait_sec=args.wait,
             reuse_booted=args.reuse_booted,
             request_id=args.request_id,
+            priority=args.priority,
             as_json=args.as_json,
         )
+    if command == "run":
+        return cmd_run(config, resolved_adapters, args, run_command, free_pct_fn)
+    if command == "drain":
+        return cmd_drain(config, args.reason, args.as_json)
+    if command == "resume":
+        return cmd_resume(config, args.as_json)
     if command == "renew":
         return cmd_renew(
             config, resolved_adapters, args.device_id, args.ttl, args.force, args.as_json
@@ -487,7 +628,9 @@ def run_cli(
     if command == "stale":
         as_json = getattr(args, "as_json", False)
         platform = getattr(args, "platform", "all")
-        return cmd_stale(config, resolved_adapters, platform, as_json)
+        return cmd_stale(
+            config, resolved_adapters, platform, as_json, args.apply, args.clean
+        )
     if command == "slim":
         return cmd_slim(
             config,

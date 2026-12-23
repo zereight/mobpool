@@ -16,7 +16,7 @@ Use `mobpool` before booting or shutting down any iOS simulator or Android emula
 5. **Release when done** with `mobpool release <id>` (pass `--keep-apps` if you want installed apps preserved).
 6. **Use Argent by default** for UI inspection and one-off checks against the `UDID` (iOS) or `emulator-XXXX` serial (Android) returned by `mobpool acquire`.
 7. **Maestro is optional, only for existing or repeatable multi-step flows.** Pass `--device <id>` with exactly one ID you acquired to every `maestro` command that touches a device, and never use `--shards`, `--shard-all` or `--shard-split`. If `maestro` is missing or fails on the device or its OS/API level, switch back to Argent right away; do not install it or retry workarounds.
-8. **Do not shut down a device just because `mobpool stale` calls it a candidate.** The report is a hint for a human; it never releases, shuts down or re-claims anything by itself.
+8. **Do not shut down a device just because `mobpool stale` calls it a candidate.** The report is a hint for a human. Do not run `mobpool stale --apply`, `mobpool drain` or `mobpool resume` unless the user asks for it.
 
 ## Commands
 
@@ -26,6 +26,7 @@ mobpool preflight --platform ios               # check caps & Mac free memory
 mobpool acquire --platform ios --owner <task>  # boot slim pool sim & record TTL lease
 mobpool acquire --platform android --owner <task>
 mobpool acquire --platform ios --owner <task> --wait 5m  # queue instead of failing when full
+mobpool run --platform ios --wait 5m -- <command>  # one command: lease, renew, release automatically
 mobpool renew <id> --ttl 3600                  # extend your own lease (heartbeat)
 mobpool release <id>                           # clean apps, shut down, unclaim
 mobpool owners                                 # list all claimed devices

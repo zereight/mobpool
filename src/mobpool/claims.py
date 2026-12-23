@@ -8,13 +8,13 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 import time
 from typing import Callable
 import uuid
 
 from mobpool.config import AUTO_SESSION_PREFIX, MobpoolConfig
 from mobpool.events import EVENT_EXPIRE, append_event
+from mobpool.jsonfile import pid_alive, write_json
 from mobpool.lock import LockTimeoutError, state_lock
 from mobpool.procs import (
     AncestorProcess,
@@ -66,7 +66,7 @@ class ClaimRecord:
         return (
             self.state == STATE_BOOTING
             and self.booting_pid > 0
-            and not _pid_alive(self.booting_pid)
+            and not pid_alive(self.booting_pid)
         )
 
     def remaining_sec(self, now: float | None = None) -> int:
@@ -142,16 +142,6 @@ class OwnerInfo:
         return f"{self.source}:{self.label}{suffix}"
 
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
 def _safe_id(device_id: str) -> str:
     return _SAFE_FILENAME_RE.sub("_", device_id)
 
@@ -178,31 +168,6 @@ def _workspace_matches(cfg: MobpoolConfig, path_str: str) -> bool:
     return current == target or target in current.parents
 
 
-def _atomic_write_json(target: Path, data: dict[str, object]) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(data, indent=2) + "\n"
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = fh.name
-            fh.write(raw)
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
-
-
 def lease_ttl(cfg: MobpoolConfig, ttl_sec: int | None) -> int:
     """The TTL a lease gets: at least a minute, at most ``max_ttl_sec``."""
     wanted = cfg.default_ttl_sec if ttl_sec is None else int(ttl_sec)
@@ -213,7 +178,7 @@ def current_session(cfg: MobpoolConfig) -> str:
     return os.environ.get("MOBPOOL_SESSION", "").strip() or cfg.session
 
 
-def _is_own_lease(cfg: MobpoolConfig, record: ClaimRecord) -> bool:
+def is_own_lease(cfg: MobpoolConfig, record: ClaimRecord) -> bool:
     """Whether the calling session is the one that holds this lease.
 
     A session id decides when both sides have one. An id taken from the agent
@@ -277,7 +242,7 @@ def write_claim(
         request_id=request_id,
     )
     target = claim_path(cfg, device_id)
-    _atomic_write_json(target, record.to_dict())
+    write_json(target, record.to_dict())
     return record
 
 
@@ -336,7 +301,7 @@ def activate_claim(
         expires_at=current + ttl_sec,
         ttl_sec=ttl_sec,
     )
-    _atomic_write_json(claim_path(cfg, device_id), updated.to_dict())
+    write_json(claim_path(cfg, device_id), updated.to_dict())
     return updated
 
 
@@ -374,7 +339,7 @@ def renew_claim(
         existing, updated_at=current, expires_at=current + ttl, ttl_sec=ttl
     )
     target = claim_path(cfg, device_id)
-    _atomic_write_json(target, updated.to_dict())
+    write_json(target, updated.to_dict())
     return updated
 
 
@@ -472,7 +437,7 @@ def _legacy_sg_owner(
         return None
     pid = int(data.get("ownerPid", 0) or 0)
     ts = float(data.get("ts", 0.0) or 0.0)
-    if not pid or not _pid_alive(pid) or (now - ts) > 86400:
+    if not pid or not pid_alive(pid) or (now - ts) > 86400:
         return None
     workspace = str(data.get("workspace", ""))
     label = f"{Path(workspace).name or 'session'}@{pid}"
@@ -495,7 +460,7 @@ def _legacy_ad_owner(
             continue
         pid = int(data.get("ownerPid", 0) or 0)
         did = (data.get("device") or {}).get("id")
-        if did == device_id and pid and _pid_alive(pid):
+        if did == device_id and pid and pid_alive(pid):
             workspace = str(data.get("workspace", ""))
             return OwnerInfo(
                 source="agent-device",
@@ -524,7 +489,7 @@ def resolve_owner(
                 else bool(cfg.owner_label) and record.owner == cfg.owner_label
             ) or (match_workspace and _workspace_matches(cfg, record.workspace))
         else:
-            is_self = _is_own_lease(cfg, record)
+            is_self = is_own_lease(cfg, record)
         return OwnerInfo(
             source="mobpool",
             label=record.owner,
