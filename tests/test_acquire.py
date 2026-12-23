@@ -200,7 +200,8 @@ class TestBootingReservation(AcquireCase):
         self.assertTrue(self.acquire().ok)
 
     def test_lease_from_before_a_restart_ends(self) -> None:
-        write_claim(self.cfg, "SIM-1", "ios", owner="me")
+        with mock.patch("mobpool.claims.current_boot_session", return_value="first"):
+            write_claim(self.cfg, "SIM-1", "ios", owner="me")
         with mock.patch("mobpool.claims.current_boot_session", return_value="later"):
             self.assertIsNone(read_active_claim(self.cfg, "SIM-1"))
         with mock.patch("mobpool.claims.current_boot_session", return_value=""):
@@ -338,8 +339,6 @@ class TestReuse(AcquireCase):
 
     def test_device_running_after_a_mac_restart_is_not_taken(self) -> None:
         self.lease_event(boot_session="an-earlier-boot")
-        if current_boot_session():
-            self.refused("Mac restarted")
         with mock.patch("mobpool.stale.current_boot_session", return_value="now"):
             self.refused("Mac restarted")
             self.assertEqual(
