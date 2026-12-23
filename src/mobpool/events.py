@@ -22,6 +22,8 @@ from typing import Any
 
 from mobpool.config import MobpoolConfig
 
+EVENT_BOOT_START = "boot_start"
+EVENT_BOOT_FAIL = "boot_fail"
 EVENT_ACQUIRE = "acquire"
 EVENT_RENEW = "renew"
 EVENT_RENEW_MISS = "renew_miss"
@@ -30,6 +32,8 @@ EVENT_EXPIRE = "expire"
 EVENT_STALE_SEEN = "stale_seen"
 
 EVENT_NAMES: tuple[str, ...] = (
+    EVENT_BOOT_START,
+    EVENT_BOOT_FAIL,
     EVENT_ACQUIRE,
     EVENT_RENEW,
     EVENT_RENEW_MISS,

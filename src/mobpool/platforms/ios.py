@@ -8,7 +8,8 @@ import shutil
 import subprocess
 
 from mobpool.config import MobpoolConfig
-from mobpool.platforms.base import DeviceInfo, find_tool
+from mobpool.platforms.base import DeviceInfo, DeviceListError, find_tool
+from mobpool.procs import process_start_time
 
 
 def find_simslim() -> str | None:
@@ -118,8 +119,18 @@ class IOSAdapter:
         except Exception:
             return {}
 
+    def list_available_strict(self) -> list[DeviceInfo]:
+        """Like list_available, but a failed query is an error, not "none"."""
+        listing = self._simctl_json("available")
+        if not isinstance(listing.get("devices"), dict):
+            raise DeviceListError("xcrun simctl could not list the iOS simulators")
+        return self._parse_devices(listing)
+
     def list_available(self) -> list[DeviceInfo]:
-        devs_map = self._simctl_json("available").get("devices", {})
+        return self._parse_devices(self._simctl_json("available"))
+
+    def _parse_devices(self, listing: dict[str, object]) -> list[DeviceInfo]:
+        devs_map = listing.get("devices", {})
         if not isinstance(devs_map, dict):
             return []
         result: list[DeviceInfo] = []
@@ -216,7 +227,7 @@ class IOSAdapter:
             cmd,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=self.cfg.ios_boot_timeout_sec,
         )
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or f"simslim on failed for {device_id}")
@@ -227,7 +238,7 @@ class IOSAdapter:
             [self._simslim_cmd(), "boot", device_id],
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=self.cfg.ios_boot_timeout_sec,
         )
         if boot.returncode != 0:
             raise RuntimeError(boot.stderr.strip() or f"simslim boot failed for {device_id}")
@@ -287,7 +298,8 @@ class IOSAdapter:
                     timeout=30,
                 )
 
-    def is_app_running(self, device_id: str) -> bool:
+    def app_running_state(self, device_id: str) -> bool | None:
+        """Whether the target app runs there; None when it cannot be told."""
         if not self.cfg.app_id:
             return False
         try:
@@ -297,9 +309,20 @@ class IOSAdapter:
                 text=True,
                 timeout=20,
             )
-            return f"UIKitApplication:{self.cfg.app_id}" in proc.stdout
         except Exception:
-            return False
+            return None
+        if proc.returncode != 0:
+            return None
+        return f"UIKitApplication:{self.cfg.app_id}" in proc.stdout
+
+    def is_app_running(self, device_id: str) -> bool:
+        return self.app_running_state(device_id) is True
+
+    def started_at(self, device_id: str) -> float | None:
+        """When this simulator's own launchd started."""
+        return process_start_time(
+            lambda command: "launchd_sim" in command and device_id in command
+        )
 
     def shutdown_hint(self, device: DeviceInfo) -> str:
         return f"simslim shutdown {device.device_id}"

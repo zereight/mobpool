@@ -59,6 +59,13 @@ def _resolve_int(name: str, file_cfg: dict[str, Any], key: str, default: int) ->
     return default
 
 
+def _clamp(key: str, value: int, low: int, high: int) -> int:
+    bounded = max(low, min(high, value))
+    if bounded != value:
+        _warn(f"{key}={value} is outside {low}-{high}; using {bounded}.")
+    return bounded
+
+
 def _resolve_str(name: str, file_cfg: dict[str, Any], key: str, default: str) -> str:
     raw = os.environ.get(name, "").strip()
     if raw:
@@ -91,6 +98,9 @@ class MobpoolConfig:
     legacy_sg_pool_file: Path
     events_file: Path | None = None
     stale_after_min: int = 60
+    starts_at_once: int = 1
+    ios_boot_timeout_sec: int = 120
+    android_boot_timeout_sec: int = 120
 
 
 def load_config() -> MobpoolConfig:
@@ -163,5 +173,30 @@ def load_config() -> MobpoolConfig:
         events_file=events_file,
         stale_after_min=_resolve_int(
             "MOBPOOL_STALE_AFTER_MIN", file_cfg, "stale_after_min", 60
+        ),
+        starts_at_once=_clamp(
+            "starts_at_once",
+            _resolve_int("MOBPOOL_STARTS_AT_ONCE", file_cfg, "starts_at_once", 1),
+            1,
+            4,
+        ),
+        ios_boot_timeout_sec=_clamp(
+            "ios_boot_timeout_sec",
+            _resolve_int(
+                "MOBPOOL_IOS_BOOT_TIMEOUT", file_cfg, "ios_boot_timeout_sec", 120
+            ),
+            30,
+            900,
+        ),
+        android_boot_timeout_sec=_clamp(
+            "android_boot_timeout_sec",
+            _resolve_int(
+                "MOBPOOL_ANDROID_BOOT_TIMEOUT",
+                file_cfg,
+                "android_boot_timeout_sec",
+                120,
+            ),
+            30,
+            900,
         ),
     )

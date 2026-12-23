@@ -30,6 +30,10 @@ def find_tool(
     return None
 
 
+class DeviceListError(RuntimeError):
+    """The platform tools could not say which devices are running."""
+
+
 @dataclass(frozen=True)
 class DeviceInfo:
     platform: str
@@ -71,3 +75,10 @@ class PlatformAdapter(Protocol):
     def is_app_running(self, device_id: str) -> bool: ...
 
     def shutdown_hint(self, device: DeviceInfo) -> str: ...
+
+    # Optional; callers go through the helpers in service.py, which fall
+    # back to the safe answer when an adapter lacks one of these:
+    #   list_available_strict() -> list[DeviceInfo]   raises DeviceListError
+    #   app_running_state(device_id) -> bool | None   None = could not tell
+    #   started_at(device_id) -> float | None         None = could not tell
+    #   is_ready(device_id) -> bool

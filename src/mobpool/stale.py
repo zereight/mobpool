@@ -29,6 +29,8 @@ from mobpool.claims import resolve_owner
 from mobpool.config import MobpoolConfig
 from mobpool.events import (
     EVENT_ACQUIRE,
+    EVENT_BOOT_FAIL,
+    EVENT_BOOT_START,
     EVENT_RELEASE,
     EVENT_STALE_SEEN,
     append_event,
@@ -41,6 +43,7 @@ from mobpool.procs import (
     ProcessRow,
     alive_ancestor_commands,
     alive_ancestors,
+    current_boot_session,
     read_process_table,
 )
 
@@ -56,6 +59,12 @@ REASON_NOT_EXPIRED = "lease not expired"
 REASON_NO_ANCESTORS = "no ancestor record"
 REASON_ANCESTOR_ALIVE = "ancestor alive"
 REASON_RELEASED = "released"
+REASON_APP_UNKNOWN = "app state unknown"
+REASON_MAC_RESTARTED = "mac restarted"
+
+# A device is up a moment before its lease is logged, and `ps` rounds to
+# whole seconds.
+_STARTED_TOLERANCE_SEC = 5.0
 
 
 def _platforms_for(selection: str) -> list[str]:
@@ -134,12 +143,13 @@ def _lease_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _last_lease_cycle(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The events of the most recent lease, from its ``acquire`` on.
 
-    A device that was released and booted again outside mobpool still
+    A boot that never became a lease counts too: its ``boot_start`` names the
+    session that left the device running.  A device that was released and booted again outside mobpool still
     carries the expired lease of the cycle before it, so only the last
     cycle may decide the verdict.
     """
     for index in range(len(history) - 1, -1, -1):
-        if str(history[index].get("event", "")) == EVENT_ACQUIRE:
+        if str(history[index].get("event", "")) in (EVENT_ACQUIRE, EVENT_BOOT_START):
             return list(history[index:])
     return list(history)
 
@@ -159,6 +169,8 @@ def _history_facts(history: list[dict[str, Any]]) -> dict[str, Any]:
         "ancestors": (),
         "released": False,
         "has_acquire": False,
+        "boot_session": "",
+        "booted_by": None,
     }
     expires_at: float | None = None
     for event in _last_lease_cycle(history):
@@ -167,18 +179,103 @@ def _history_facts(history: list[dict[str, Any]]) -> dict[str, Any]:
         if isinstance(ts, (int, float)):
             facts["last_ts"] = float(ts)
             facts["last_event"] = name
-        if name == EVENT_ACQUIRE:
+        if name in (EVENT_ACQUIRE, EVENT_BOOT_START):
+            facts["boot_session"] = str(event.get("boot_session", "") or "")
+            # Latest moment at which this lease can have started the device.
+            facts["booted_by"] = event.get(
+                "ts" if name == EVENT_ACQUIRE else "expires_at"
+            )
             facts["has_acquire"] = True
             facts["last_owner"] = str(event.get("owner", "") or "")
             facts["last_workspace"] = str(event.get("workspace", "") or "")
             facts["ancestors"] = _ancestors_from_event(event)
-        elif name == EVENT_RELEASE:
+        elif name == EVENT_RELEASE or (
+            name == EVENT_BOOT_FAIL and event.get("stopped") is True
+        ):
             facts["released"] = True
         raw_expiry = event.get("expires_at")
         if isinstance(raw_expiry, (int, float)):
             expires_at = float(raw_expiry)
     facts["expires_at"] = expires_at
     return facts
+
+
+def app_running_state(adapter: PlatformAdapter, device_id: str) -> bool | None:
+    """Tri-state app check: None when the device could not be asked."""
+    strict = getattr(adapter, "app_running_state", None)
+    try:
+        if callable(strict):
+            return strict(device_id)
+        return bool(adapter.is_app_running(device_id))
+    except Exception:
+        return None
+
+
+def reuse_refusal(
+    cfg: MobpoolConfig,
+    adapter: PlatformAdapter,
+    device_id: str,
+    *,
+    explicit: bool = False,
+    now: float | None = None,
+    process_table: Mapping[int, ProcessRow] | None = None,
+) -> str | None:
+    """Why a running device must not be leased again, or None if it may be.
+
+    By itself mobpool only takes back what its own dead session left behind:
+    the stale verdict must be ``candidate`` and the device must not have been
+    started again since.  ``explicit`` (``--reuse-booted``) also accepts a
+    device mobpool knows nothing about, but never one that shows any sign of
+    use.
+    """
+    current = time.time() if now is None else now
+    app_state = app_running_state(adapter, device_id)
+    owner = resolve_owner(
+        cfg,
+        device_id,
+        app_running_fn=lambda _device_id: app_state is True,
+        match_workspace=False,
+    )
+    if owner is not None:
+        return f"in use by {owner.display()}"
+    if app_state is None:
+        return "could not check the target app"
+
+    table = process_table if process_table is not None else read_process_table()
+    if not table:
+        return "could not read the process list"
+    history = _lease_history(read_events(cfg, device_id=device_id))
+    facts = _history_facts(history)
+    if explicit:
+        alive, _total = alive_ancestors(facts["ancestors"], table)
+        if alive and not facts["released"]:
+            return "the session that leased it is still alive"
+    else:
+        row = _evaluate_device(
+            cfg,
+            adapter,
+            adapter.platform,
+            device_id,
+            "",
+            history,
+            table,
+            current,
+            cfg.stale_after_min,
+        )
+        if row.verdict != VERDICT_CANDIDATE:
+            return row.reason
+        started_fn = getattr(adapter, "started_at", None)
+        started = started_fn(device_id) if callable(started_fn) else None
+        booted_by = facts["booted_by"]
+        if started is None or not isinstance(booted_by, (int, float)):
+            return "could not tell who started it"
+        if started > booted_by + _STARTED_TOLERANCE_SEC:
+            return "started again outside mobpool"
+
+    ready_fn = getattr(adapter, "is_ready", None)
+    if callable(ready_fn) and not ready_fn(device_id):
+        return "not responding"
+    return None
 
 
 def _evaluate_device(
@@ -216,11 +313,8 @@ def _evaluate_device(
     if not history:
         return _keep(REASON_NO_HISTORY, "no history", **common)
 
-    app_running = False
-    try:
-        app_running = bool(adapter.is_app_running(device_id))
-    except Exception:
-        app_running = False
+    app_state = app_running_state(adapter, device_id)
+    app_running = app_state is True
     common["app_running"] = app_running
 
     owner = resolve_owner(
@@ -249,6 +343,19 @@ def _evaluate_device(
         # no open lease left to expire.  A device booted again outside
         # mobpool after that is not a stale lease, it is a free device.
         return _keep(REASON_RELEASED, "released (no open lease)", **common)
+
+    if app_state is None:
+        return _keep(REASON_APP_UNKNOWN, "could not check the target app", **common)
+
+    if facts["boot_session"] and current_boot_session() not in (
+        "",
+        facts["boot_session"],
+    ):
+        # The lease's own device went down with the Mac; whatever runs now
+        # was started by someone else.
+        return _keep(
+            REASON_MAC_RESTARTED, "started after the Mac restarted", **common
+        )
 
     expires_at = facts["expires_at"]
     if expires_at is None:

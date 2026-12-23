@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import time
 
 from mobpool.config import MobpoolConfig
-from mobpool.platforms.base import DeviceInfo, find_tool
+from mobpool.platforms.base import DeviceInfo, DeviceListError, find_tool
+from mobpool.procs import process_start_time
 
 
 _ADB_DEVICE_RE = re.compile(r"^(emulator-\d+)\s+(\S+)")
@@ -86,6 +88,20 @@ def parse_qemu_metrics(ps_output: str, avd_name: str) -> tuple[int, float]:
     return total_rss_kb * 1024, total_cpu
 
 
+def _stop_process_group(proc: subprocess.Popen, grace_sec: float = 10.0) -> None:
+    """Stop an emulator we started ourselves, together with its children."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        try:
+            proc.wait(timeout=grace_sec)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
 class AndroidAdapter:
     platform = "android"
 
@@ -118,6 +134,12 @@ class AndroidAdapter:
 
     def _booted_serial_map(self) -> dict[str, str]:
         """Map avd_name -> adb serial for currently running emulators."""
+        try:
+            return self._read_serial_map()
+        except DeviceListError:
+            return {}
+
+    def _read_serial_map(self) -> dict[str, str]:
         if not self.adb:
             return {}
         try:
@@ -127,8 +149,10 @@ class AndroidAdapter:
                 text=True,
                 timeout=10,
             )
-        except Exception:
-            return {}
+        except Exception as exc:
+            raise DeviceListError(f"adb devices failed: {exc}") from exc
+        if proc.returncode != 0:
+            raise DeviceListError(f"adb devices failed: {proc.stderr.strip()}")
         mapping: dict[str, str] = {}
         for serial, state in parse_adb_emulators(proc.stdout):
             if state not in ("device", "offline"):
@@ -178,8 +202,14 @@ class AndroidAdapter:
         except Exception:
             return ""
 
+    def list_available_strict(self) -> list[DeviceInfo]:
+        """Like list_available, but a failed query is an error, not "none"."""
+        return self._devices(self._read_serial_map())
+
     def list_available(self) -> list[DeviceInfo]:
-        booted = self._booted_serial_map()
+        return self._devices(self._booted_serial_map())
+
+    def _devices(self, booted: dict[str, str]) -> list[DeviceInfo]:
         avds = self._list_avd_names()
         all_names = list(dict.fromkeys([*avds, *booted.keys()]))
         return [
@@ -249,38 +279,79 @@ class AndroidAdapter:
             raise RuntimeError(proc.stderr.strip() or f"avdslim on failed for {device_id}")
         return proc.stdout.strip() or f"slimmed {device_id}"
 
-    def boot_and_slim(self, device_id: str, timeout_sec: float = 120.0) -> str:
+    def boot_and_slim(self, device_id: str, timeout_sec: float | None = None) -> str:
         if not self.emulator or not self.adb:
             raise RuntimeError("Android SDK emulator/adb not found")
         existing = self._booted_serial_map().get(device_id)
         if existing:
             return existing
 
+        if timeout_sec is None:
+            timeout_sec = self.cfg.android_boot_timeout_sec
         cmd = [self.emulator, "-avd", device_id, *self.cfg.android_flags]
-        subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        try:
+            return self._wait_for_boot(device_id, proc, timeout_sec)
+        except BaseException:
+            # An emulator that never registered with adb can only be stopped
+            # through the process group we started.
+            _stop_process_group(proc)
+            raise
 
+    def _wait_for_boot(
+        self, device_id: str, proc: subprocess.Popen, timeout_sec: float
+    ) -> str:
         deadline = time.monotonic() + timeout_sec
-        serial = ""
         while time.monotonic() < deadline:
             serial = self._booted_serial_map().get(device_id, "")
-            if serial:
-                boot_check = subprocess.run(
-                    [self.adb, "-s", serial, "shell", "getprop", "sys.boot_completed"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
+            if serial and self._boot_completed(serial):
+                return serial
+            if proc.poll():
+                raise RuntimeError(
+                    f"Android AVD {device_id} exited while booting "
+                    f"(status {proc.returncode})."
                 )
-                if boot_check.stdout.strip() == "1":
-                    return serial
             time.sleep(2.0)
         raise RuntimeError(
             f"Timed out waiting for Android AVD {device_id} to finish booting."
         )
+
+    def _boot_completed(self, serial: str) -> bool:
+        try:
+            proc = subprocess.run(
+                [self.adb or "adb", "-s", serial, "shell", "getprop", "sys.boot_completed"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            return False
+        return proc.returncode == 0 and proc.stdout.strip() == "1"
+
+    def is_ready(self, device_id: str) -> bool:
+        """Booted for real: adb also lists emulators that are offline."""
+        serial = self._resolve_serial(device_id)
+        return bool(serial) and self._boot_completed(serial)
+
+    def started_at(self, device_id: str) -> float | None:
+        """When the emulator process of this AVD started."""
+
+        def _matches(command: str) -> bool:
+            words = command.split()
+            return "qemu-system" in command and (
+                f"@{device_id}" in words
+                or any(
+                    flag == "-avd" and name == device_id
+                    for flag, name in zip(words, words[1:])
+                )
+            )
+
+        return process_start_time(_matches)
 
     def _resolve_serial(self, device_or_serial: str) -> str:
         if device_or_serial.startswith("emulator-"):
@@ -326,22 +397,30 @@ class AndroidAdapter:
                     timeout=20,
                 )
 
-    def is_app_running(self, device_id: str) -> bool:
-        if not self.adb or not self.cfg.app_id:
+    def app_running_state(self, device_id: str) -> bool | None:
+        """Whether the target app runs there; None when it cannot be told."""
+        if not self.cfg.app_id:
             return False
         serial = self._resolve_serial(device_id)
-        if not serial:
-            return False
+        if not self.adb or not serial:
+            return None
         try:
+            # The trailing echo tells "no such process" from a dead connection.
             proc = subprocess.run(
-                [self.adb, "-s", serial, "shell", "pidof", self.cfg.app_id],
+                [self.adb, "-s", serial, "shell", f"pidof {self.cfg.app_id}; echo done"],
                 capture_output=True,
                 text=True,
                 timeout=10,
             )
-            return proc.returncode == 0 and bool(proc.stdout.strip())
         except Exception:
-            return False
+            return None
+        words = proc.stdout.split()
+        if not words or words[-1] != "done":
+            return None
+        return len(words) > 1
+
+    def is_app_running(self, device_id: str) -> bool:
+        return self.app_running_state(device_id) is True
 
     def shutdown_hint(self, device: DeviceInfo) -> str:
         target = device.runtime_id or device.device_id

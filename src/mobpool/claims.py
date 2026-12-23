@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import glob
 import json
 import os
@@ -11,10 +11,15 @@ import re
 import tempfile
 import time
 from typing import Callable
+import uuid
 
 from mobpool.config import MobpoolConfig
 from mobpool.events import EVENT_EXPIRE, append_event
-from mobpool.procs import AncestorProcess
+from mobpool.lock import LockTimeoutError, state_lock
+from mobpool.procs import AncestorProcess, current_boot_session
+
+STATE_ACTIVE = "active"
+STATE_BOOTING = "booting"
 
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -32,6 +37,30 @@ class ClaimRecord:
     ttl_sec: int
     session: str = ""
     ancestors: tuple[AncestorProcess, ...] = ()
+    state: str = STATE_ACTIVE
+    lease_id: str = ""
+    boot_session: str = ""
+    # The mobpool process doing the boot; only meaningful while booting.
+    booting_pid: int = 0
+
+    def ended(self, now: float) -> bool:
+        """Whether this lease no longer protects its device.
+
+        Besides running out, a lease ends when the Mac restarted (nothing it
+        described is still running) and a booting reservation ends as soon as
+        the process that was booting the device is gone.
+        """
+        if self.expires_at <= now:
+            return True
+        if self.boot_session:
+            current = current_boot_session()
+            if current and current != self.boot_session:
+                return True
+        return (
+            self.state == STATE_BOOTING
+            and self.booting_pid > 0
+            and not _pid_alive(self.booting_pid)
+        )
 
     def remaining_sec(self, now: float | None = None) -> int:
         current = time.time() if now is None else now
@@ -49,6 +78,10 @@ class ClaimRecord:
             "ttl_sec": self.ttl_sec,
             "session": self.session,
             "ancestors": [ancestor.to_dict() for ancestor in self.ancestors],
+            "state": self.state,
+            "lease_id": self.lease_id,
+            "boot_session": self.boot_session,
+            "booting_pid": self.booting_pid,
         }
 
     @classmethod
@@ -71,6 +104,10 @@ class ClaimRecord:
             ttl_sec=int(data.get("ttl_sec", 0)),
             session=str(data.get("session", "") or ""),
             ancestors=tuple(ancestors),
+            state=str(data.get("state", "") or STATE_ACTIVE),
+            lease_id=str(data.get("lease_id", "") or ""),
+            boot_session=str(data.get("boot_session", "") or ""),
+            booting_pid=int(data.get("booting_pid", 0) or 0),
         )
 
 
@@ -80,12 +117,15 @@ class OwnerInfo:
     label: str
     is_self: bool
     expires_in_sec: int | None = None
+    state: str = STATE_ACTIVE
 
     def display(self) -> str:
         suffix = ""
         if self.expires_in_sec is not None:
             mins = max(1, (self.expires_in_sec + 59) // 60)
             suffix += f" ({mins}m left)"
+        if self.state == STATE_BOOTING:
+            suffix += " (booting)"
         if self.is_self:
             suffix += " (self)"
         return f"{self.source}:{self.label}{suffix}"
@@ -162,6 +202,7 @@ def write_claim(
     workspace: str | None = None,
     session: str | None = None,
     ancestors: tuple[AncestorProcess, ...] | None = None,
+    state: str = STATE_ACTIVE,
 ) -> ClaimRecord:
     current = time.time() if now is None else now
     ttl = cfg.default_ttl_sec if ttl_sec is None else max(60, int(ttl_sec))
@@ -180,6 +221,10 @@ def write_claim(
         ttl_sec=ttl,
         session=str(session or "").strip(),
         ancestors=tuple(ancestors or ()),
+        state=state,
+        lease_id=uuid.uuid4().hex,
+        boot_session=current_boot_session(),
+        booting_pid=os.getpid() if state == STATE_BOOTING else 0,
     )
     target = claim_path(cfg, device_id)
     _atomic_write_json(target, record.to_dict())
@@ -200,9 +245,63 @@ def read_active_claim(
     except Exception:
         return None
     current = time.time() if now is None else now
-    if record.expires_at <= current:
+    if record.ended(current):
         return None
     return record
+
+
+def claim_unreadable(cfg: MobpoolConfig, device_id: str) -> bool:
+    """Whether a lease file exists that cannot be understood.
+
+    Such a device has an unknown owner; treating it as free could hand a
+    device in use to someone else.
+    """
+    target = claim_path(cfg, device_id)
+    try:
+        ClaimRecord.from_dict(json.loads(target.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return True
+    return False
+
+
+def activate_claim(
+    cfg: MobpoolConfig, device_id: str, lease_id: str, ttl_sec: int
+) -> ClaimRecord | None:
+    """Turn our booting reservation into a lease.
+
+    Call with the state lock held. Returns None when the reservation is no
+    longer ours, in which case the device must be left alone.
+    """
+    record = read_active_claim(cfg, device_id)
+    if record is None or record.lease_id != lease_id:
+        return None
+    current = time.time()
+    updated = replace(
+        record,
+        state=STATE_ACTIVE,
+        booting_pid=0,
+        updated_at=current,
+        expires_at=current + ttl_sec,
+        ttl_sec=ttl_sec,
+    )
+    _atomic_write_json(claim_path(cfg, device_id), updated.to_dict())
+    return updated
+
+
+def booting_claims(cfg: MobpoolConfig, now: float | None = None) -> list[ClaimRecord]:
+    """Every reservation whose device is being booted right now."""
+    current = time.time() if now is None else now
+    found: list[ClaimRecord] = []
+    for path in cfg.claims_dir.glob("*.json"):
+        try:
+            record = ClaimRecord.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        except Exception:
+            continue
+        if record.state == STATE_BOOTING and not record.ended(current):
+            found.append(record)
+    return found
 
 
 def renew_claim(
@@ -216,17 +315,8 @@ def renew_claim(
         return None
     current = time.time() if now is None else now
     ttl = existing.ttl_sec if ttl_sec is None else max(60, int(ttl_sec))
-    updated = ClaimRecord(
-        device_id=existing.device_id,
-        platform=existing.platform,
-        owner=existing.owner,
-        workspace=existing.workspace,
-        created_at=existing.created_at,
-        updated_at=current,
-        expires_at=current + ttl,
-        ttl_sec=ttl,
-        session=existing.session,
-        ancestors=existing.ancestors,
+    updated = replace(
+        existing, updated_at=current, expires_at=current + ttl, ttl_sec=ttl
     )
     target = claim_path(cfg, device_id)
     _atomic_write_json(target, updated.to_dict())
@@ -246,13 +336,35 @@ def prune_expired_claims(cfg: MobpoolConfig, now: float | None = None) -> int:
     if not cfg.claims_dir.is_dir():
         return 0
     current = time.time() if now is None else now
-    removed = 0
-    for path in cfg.claims_dir.glob("*.json"):
+
+    def _ended(path: Path) -> ClaimRecord | None:
         try:
             record = ClaimRecord.from_dict(json.loads(path.read_text(encoding="utf-8")))
         except Exception:
-            continue
-        if record.expires_at <= current:
+            return None
+        return record if record.ended(current) else None
+
+    ended = [path for path in cfg.claims_dir.glob("*.json") if _ended(path)]
+    if not ended:
+        return 0
+    try:
+        # Judge again under the lock: a renew may have replaced the file.
+        with state_lock(cfg.config_dir):
+            return _remove_ended(cfg, ended, _ended, current)
+    except LockTimeoutError:
+        return 0
+
+
+def _remove_ended(
+    cfg: MobpoolConfig,
+    paths: list[Path],
+    read_ended: Callable[[Path], ClaimRecord | None],
+    current: float,
+) -> int:
+    removed = 0
+    for path in paths:
+        record = read_ended(path)
+        if record is not None:
             try:
                 path.unlink()
                 removed += 1
@@ -363,7 +475,10 @@ def resolve_owner(
             label=record.owner,
             is_self=is_self,
             expires_in_sec=record.remaining_sec(current),
+            state=record.state,
         )
+    if claim_unreadable(cfg, device_id):
+        return OwnerInfo(source="mobpool", label="unreadable lease", is_self=False)
 
     for detector in (
         lambda: _rb_owner(cfg, device_id, match_workspace=match_workspace),

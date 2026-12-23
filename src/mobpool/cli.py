@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
+import re
+import signal
 import sys
+import threading
 import time
-from typing import Callable, Sequence
+from typing import Callable, Iterator, Sequence
 
 from mobpool.claims import prune_expired_claims
 from mobpool.config import MobpoolConfig, load_config
@@ -138,6 +142,33 @@ def cmd_preflight(
     return 0 if ok else 1
 
 
+def parse_duration(text: str) -> int:
+    """Seconds from ``90``, ``90s``, ``5m`` or ``1h``."""
+    match = re.fullmatch(r"(\d+)([smh]?)", text.strip())
+    if not match:
+        raise argparse.ArgumentTypeError(
+            f"{text!r} is not a duration such as 90s, 5m or 1h"
+        )
+    return int(match.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[match.group(2)]
+
+
+@contextmanager
+def _sigterm_as_exit() -> Iterator[None]:
+    """Let a killed acquire run its cleanup instead of leaving a device on."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _exit(_signum: int, _frame: object) -> None:
+        raise SystemExit(143)
+
+    previous = signal.signal(signal.SIGTERM, _exit)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def cmd_acquire(
     cfg: MobpoolConfig,
     adapters: dict[str, PlatformAdapter],
@@ -145,22 +176,27 @@ def cmd_acquire(
     ttl_sec: int | None,
     owner: str | None,
     free_pct_fn: Callable[[], int | None],
+    wait_sec: float = 0.0,
+    reuse_booted: bool = False,
 ) -> int:
     def _log(line: str) -> None:
-        if line.startswith("SKIP "):
+        if line.startswith(("SKIP ", "WAIT ")):
             print(line, file=sys.stderr)
         else:
             print(line)
 
-    result = acquire_device(
-        cfg,
-        adapters,
-        platform=platform,
-        ttl_sec=ttl_sec,
-        owner=owner,
-        free_pct_fn=free_pct_fn,
-        on_log=_log,
-    )
+    with _sigterm_as_exit():
+        result = acquire_device(
+            cfg,
+            adapters,
+            platform=platform,
+            ttl_sec=ttl_sec,
+            owner=owner,
+            free_pct_fn=free_pct_fn,
+            wait_sec=wait_sec,
+            reuse_booted=reuse_booted,
+            on_log=_log,
+        )
     if result.message:
         print(result.message)
     return result.exit_code
@@ -287,6 +323,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_acq.add_argument("--platform", choices=("ios", "android"), default="ios")
     p_acq.add_argument("--ttl", type=int, default=None, help="Lease TTL in seconds.")
     p_acq.add_argument("--owner", type=str, default=None, help="Owner label for this lease.")
+    p_acq.add_argument(
+        "--wait",
+        type=parse_duration,
+        default=0,
+        metavar="TIME",
+        help="Wait up to TIME (90s, 5m, 1h) for a free slot or device.",
+    )
+    p_acq.add_argument(
+        "--reuse-booted",
+        action="store_true",
+        help="Also lease a running pool device mobpool has no record of, if it shows no sign of use.",
+    )
 
     p_ren = sub.add_parser("renew", help="Extend an active TTL lease (heartbeat).")
     p_ren.add_argument("device_id")
@@ -350,7 +398,14 @@ def run_cli(
         return cmd_preflight(config, resolved_adapters, args.platform, free_pct_fn)
     if command == "acquire":
         return cmd_acquire(
-            config, resolved_adapters, args.platform, args.ttl, args.owner, free_pct_fn
+            config,
+            resolved_adapters,
+            args.platform,
+            args.ttl,
+            args.owner,
+            free_pct_fn,
+            wait_sec=args.wait,
+            reuse_booted=args.reuse_booted,
         )
     if command == "renew":
         return cmd_renew(config, resolved_adapters, args.device_id, args.ttl, args.force)

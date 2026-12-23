@@ -131,7 +131,7 @@ flowchart LR
     subgraph Core["mobpool Core (Python stdlib)"]
         CLI["mobpool CLI<br/>init · audit · preflight · acquire · renew · release"]
         SVC["Service Layer<br/>(service.py)"]
-        LOCK["Atomic Boot Lock<br/>(mkdir + stale PID recovery)"]
+        LOCK["Atomic Boot Lock<br/>(reserve, then boot outside it)"]
         GUARD["Caps & Memory Floor<br/>(IOS/ANDROID/TOTAL + memory_pressure)"]
         CLAIMS["Owner & TTL Lease Resolver<br/>(TTL leases · worktrees · sim-guard · live app)"]
         POOL["Pool Store<br/>(~/.config/mobpool/pools.json)"]
@@ -217,12 +217,24 @@ sequenceDiagram
 | `mobpool init` | `--platform ios\|android\|all`, `--count N` | Picks unowned devices (preferring plain `iOS-X-Y` runtimes), applies slimming, and saves pool to `~/.config/mobpool/pools.json` |
 | `mobpool audit` | `--platform ios\|android\|all`, `--json` | Lists booted devices, RAM/CPU usage, slim status, active owners, and Mac free memory % |
 | `mobpool preflight` | `--platform ios\|android` | Runs audit and exits non-zero if platform cap, total cap, or Mac memory floor would be exceeded |
-| `mobpool acquire` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL` | Atomically acquires lock, checks caps/memory, boots a free slim pool device, and writes a TTL lease |
+| `mobpool acquire` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL`, `--wait TIME`, `--reuse-booted` | Takes back a running pool device whose session died, or reserves a free one under the lock, checks caps/memory, boots it slim, and writes a TTL lease ([details](#how-acquire-picks-a-device)) |
 | `mobpool renew <id>` | `--ttl SEC`, `--force` | Extends an active TTL lease (heartbeat) by UDID, AVD name, or `emulator-XXXX` serial; refuses leases owned by another session unless `--force` |
 | `mobpool release <id>` | `--keep-apps`, `--force` | Refuses to kill non-self owned devices unless `--force`; cleans user apps, shuts down, and removes lease |
 | `mobpool owners` | `--platform ios\|android\|all` | Lists all currently claimed devices and their resolved owner source |
 | `mobpool stale` | `--platform ios\|android\|all`, `--json` | Read-only report of booted pool devices whose lease expired and whose recorded session processes are gone; never boots, shuts down or releases anything |
 | `mobpool slim <id>` | `--platform ios\|android`, `--force` | Applies the slimming profile (`simslim on` / `avdslim on`); blocks non-self owned devices unless `--force` |
+
+---
+
+### How `acquire` Picks a Device
+
+1. **A running pool device left behind by a dead session** is leased again without a reboot. It needs no new slot, so it works at the cap too. This only happens when `mobpool stale` would call the device a `candidate` *and* it has not been started again since that lease. A running device mobpool cannot place (for example one you booted from Xcode) is left alone; `--reuse-booted` accepts it if nothing shows it is in use: no owner, no running `MOBPOOL_APP_ID` app, no live session.
+2. **A free pool device** is reserved first and booted afterwards. The reservation shows as `(booting)` in `audit` and `owners`, counts towards the caps, and ends by itself if the booting process dies. `MOBPOOL_STARTS_AT_ONCE` says how many devices may boot at the same time.
+3. **If a boot fails or times out**, the device is shut down (apps and data stay) and the next pool device is tried, at most three.
+
+`--wait 5m` keeps trying while the caps, the memory floor, another boot or busy devices stand in the way (`90s`, `5m`, `1h`; plain numbers are seconds). Without it `acquire` answers at once, except that it queues up to 10 seconds behind another boot.
+
+A lease also ends when the Mac restarts, because its device is no longer running.
 
 ---
 
@@ -232,6 +244,8 @@ A lease file only says "who owns this device right now"; when it expires the fil
 
 | Event | Written when |
 |---|---|
+| `boot_start` | A device was reserved and its boot began; same fields as `acquire` |
+| `boot_fail` | That boot failed; records the reason and whether the device was `stopped` |
 | `acquire` | A lease was written; records owner, workspace, TTL, expiry, `MOBPOOL_SESSION` and the ancestor process chain of the acquiring `mobpool` process |
 | `renew` | A lease was extended |
 | `renew_miss` | A renew was attempted but no active lease existed |
@@ -246,7 +260,7 @@ A newly created event log is private (`0600`), because it names workspaces and p
 `mobpool stale` is a **read-only** report over the booted pool devices. It labels each device `candidate` or `keep`:
 
 - `candidate` — the lease expired more than `MOBPOOL_STALE_AFTER_MIN` minutes ago, the recorded ancestor processes are all gone, and nobody owns the device (no app, no external claim).
-- `keep` — with the reason: `no history`, `claim active`, `app running`, `owned by another session`, `released`, `no expiry record`, `lease not expired`, `no ancestor record`, or `ancestor alive`.
+- `keep` — with the reason: `no history`, `claim active`, `app running`, `owned by another session`, `released`, `no expiry record`, `lease not expired`, `no ancestor record`, `ancestor alive`, `app state unknown`, or `mac restarted`.
 
 Only the most recent lease of a device counts, the events from its last `acquire` on. A lease that was `release`d on purpose leaves no open lease to expire, so such a device stays `keep` (`released`) even when it was booted again outside mobpool afterwards.
 
@@ -258,7 +272,7 @@ mobpool stale --platform ios     # one platform only
 mobpool stale --json             # machine readable report
 ```
 
-The command never boots, shuts down, releases or re-claims a device, and it changes nothing about how `acquire` behaves. Deciding to shut a candidate down stays a deliberate, human step.
+The command never boots, shuts down, releases or re-claims a device, but `acquire` uses the same verdict to take back a dead session's device. Deciding to shut a candidate down stays a deliberate, human step.
 
 ---
 
@@ -311,8 +325,11 @@ The web dashboard (`mobpool gui`) and the macOS app were removed after `v0.1.0`;
 | `MOBPOOL_WORKTREE_CLAIMS_DIR` | `worktree_claims_dir` | unset | Directory of `<device_id>/owner` external worktree claim files (also checks `RB_CLAIMS`) |
 | `MOBPOOL_FORCE_RELEASE` | — | `0` | Set `1` to bypass non-self owner protection on `release` |
 | `MOBPOOL_SESSION` | — | unset | Optional session label written into new leases and the event log |
-| `MOBPOOL_EVENTS_FILE` | — | `<config_dir>/events.jsonl` | Append-only JSONL log of lease events (`acquire`, `renew`, `renew_miss`, `release`, `expire`, `stale_seen`) |
-| `MOBPOOL_STALE_AFTER_MIN` | `stale_after_min` | `60` | Minutes a lease must have been expired before `mobpool stale` may call a device a candidate |
+| `MOBPOOL_EVENTS_FILE` | — | `<config_dir>/events.jsonl` | Append-only JSONL log of lease events (`boot_start`, `boot_fail`, `acquire`, `renew`, `renew_miss`, `release`, `expire`, `stale_seen`) |
+| `MOBPOOL_STALE_AFTER_MIN` | `stale_after_min` | `60` | Minutes a lease must have been expired before `mobpool stale` may call a device a candidate (and `acquire` may take it back) |
+| `MOBPOOL_STARTS_AT_ONCE` | `starts_at_once` | `1` | Devices that may boot at the same time (1-4) |
+| `MOBPOOL_IOS_BOOT_TIMEOUT` | `ios_boot_timeout_sec` | `120` | Seconds one iOS boot step may take (30-900) |
+| `MOBPOOL_ANDROID_BOOT_TIMEOUT` | `android_boot_timeout_sec` | `120` | Seconds an Android boot may take (30-900) |
 
 ---
 

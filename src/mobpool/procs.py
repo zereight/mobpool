@@ -13,6 +13,7 @@ recorded entry therefore carries the process start time.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import os
 import subprocess
 import time
@@ -86,6 +87,51 @@ def parse_elapsed_seconds(text: str) -> float | None:
         except ValueError:
             return None
     return days * 86400.0 + seconds
+
+
+@lru_cache(maxsize=1)
+def current_boot_session() -> str:
+    """Id of this run of the Mac; it changes on every restart.
+
+    Empty when the platform cannot say, which callers treat as "unknown",
+    never as "restarted".
+    """
+    try:
+        proc = subprocess.run(
+            ["sysctl", "-n", "kern.bootsessionuuid"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def process_start_time(
+    matches: Callable[[str], bool],
+    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> float | None:
+    """Start time of the newest process whose full command line matches."""
+    try:
+        proc = run(
+            ["ps", "-axww", "-o", "etime=,command="],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    now = time.time()
+    starts: list[float] = []
+    for line in proc.stdout.splitlines():
+        etime, _, command = line.strip().partition(" ")
+        elapsed = parse_elapsed_seconds(etime)
+        if elapsed is not None and matches(command):
+            starts.append(now - elapsed)
+    return max(starts) if starts else None
 
 
 def read_process_table(
