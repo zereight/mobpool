@@ -18,7 +18,7 @@ from mobpool.cli import run_cli
 from mobpool.platforms.avd_files import avd_traits
 from mobpool.platforms.base import DeviceInfo
 from mobpool.platforms.ios import IOSAdapter
-from mobpool.queue import waiting
+from mobpool.queue import new_ticket, remove_ticket, write_ticket
 from mobpool.selection import Wanted, load_tags
 from mobpool.service import tag_device
 from tests.test_acquire import AcquireCase, Adapter
@@ -111,17 +111,26 @@ class TestAcquireByKind(AcquireCase):
     def test_waiting_for_one_kind_holds_nobody_up(self) -> None:
         write_claim(self.cfg, "SIM-2", "ios", owner="other", session="other")
         self.ios.devices["SIM-2"] = replace(self.ios.devices["SIM-2"], state="Booted")
-        seen: list[bool] = []
-
-        def _look(_seconds: float) -> None:
-            seen.extend(ticket.blocking for ticket in waiting(self.cfg))
-            raise KeyboardInterrupt
-
-        with mock.patch("mobpool.service.time.sleep", _look), self.assertRaises(
-            KeyboardInterrupt
-        ):
+        with mock.patch(
+            "mobpool.service.write_ticket", side_effect=KeyboardInterrupt
+        ) as written, self.assertRaises(KeyboardInterrupt):
             self.acquire(wanted=Wanted(form="tablet"), wait_sec=60)
-        self.assertEqual(seen, [False])
+        self.assertFalse(written.call_args.kwargs["blocking"])
+
+    def test_running_device_is_free_to_take_past_a_choosy_waiter(self) -> None:
+        cfg = replace(self.cfg, ios_cap=1)
+        self.ios.devices["SIM-1"] = replace(self.ios.devices["SIM-1"], state="Booted")
+        choosy = new_ticket("ios", "tablet-test", 0, choosy=True)
+        write_ticket(cfg, choosy, blocking=True)
+        plain = new_ticket("ios", "first", 0)
+        write_ticket(cfg, plain, blocking=True)
+        with mock.patch("mobpool.service._START_GRACE_SEC", 0):
+            self.assertEqual(self.acquire(cfg=cfg, reuse_booted=True).code, "queued")
+            remove_ticket(cfg, plain)
+            # Nothing may boot before the choosy one, whatever the caps say.
+            self.assertEqual(self.acquire().code, "queued")
+            result = self.acquire(cfg=cfg, reuse_booted=True)
+        self.assertEqual((result.data["device_id"], result.data["reused"]), ("SIM-1", True))
 
     def test_tags(self) -> None:
         self.assertTrue(tag_device(self.cfg, self.adapters, "SIM-3", ["ci", "pay"], []).ok)

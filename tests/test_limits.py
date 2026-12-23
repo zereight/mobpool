@@ -21,7 +21,7 @@ from mobpool.cli import run_cli
 from mobpool.config import load_config
 from mobpool.drain import clear_drain, drain_reason, set_drain
 from mobpool.host import GB, HostRoom, read_host_room, room_reasons
-from mobpool.queue import new_ticket, next_before, waiting, write_ticket
+from mobpool.queue import new_ticket, waiting, waiting_before, write_ticket
 from mobpool.runner import RUN_FAILED, run_with_device
 from mobpool.stale import collect_stale
 from mobpool.service import reclaim_stale
@@ -104,11 +104,11 @@ class TestQueue(AcquireCase):
     def test_dead_waiters_and_own_limits_hold_nobody_up(self) -> None:
         mine = new_ticket("ios", "me", 0)
         self.ticket("dead", age=60, pid=DEAD_PID)
-        self.assertIsNone(next_before(self.cfg, mine))
+        self.assertEqual(waiting_before(self.cfg, mine), [])
         capped = self.ticket("capped", age=60)
-        self.assertIsNotNone(next_before(self.cfg, mine))
+        self.assertEqual(len(waiting_before(self.cfg, mine)), 1)
         write_ticket(self.cfg, capped, blocking=False)
-        self.assertIsNone(next_before(self.cfg, mine))
+        self.assertEqual(waiting_before(self.cfg, mine), [])
 
     def test_newcomer_does_not_pass_a_waiting_request(self) -> None:
         self.pool()

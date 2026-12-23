@@ -258,8 +258,8 @@ mobpool acquire --platform ios --keep push,photos   # services slimming normally
 - `--os` compares the iOS version or, on Android, the API level. `27` also accepts `27.2`.
 - `--form` is `phone`, `tablet` or `foldable` (foldables are recognised on Android only). Watches and TVs have no form.
 - `--tag` can be repeated; the device needs every tag. Tags only choose: a request without `--tag` may still get a tagged device.
-- If no pool device fits, the answer is `no_match` at once, even with `--wait`. A request that waits for one kind of device does not hold up others.
-- `--keep` (iOS) takes `simslim` categories (`simslim profiles`), `push`, `links` or a daemon's label. It needs a fresh boot, so running devices are not reused for it. The next boot goes back to the usual profile.
+- If no pool device fits, the answer is `no_match` at once, even with `--wait`. A request that waits for one kind of device does not keep others from devices it cannot use.
+- `--keep` (iOS) takes `simslim` categories (`simslim profiles`), `push`, `links` or a daemon's label. It needs a fresh boot, so running devices are not reused for it. The next boot goes back to the usual profile; a device taken back while still running keeps the extra services until then.
 
 **Services on demand.** With `ios_slim_mode` set to `auto`, simulators boot with [`simslim auto`](https://github.com/mobai-app/simslim#services-on-demand-ios): a service that slimming turned off starts when an installed app first asks for it, and stops when idle. It needs `simslim` 0.19.0 and iOS 18.5 or newer. The first call to a heavy service can take 10 to 25 seconds, so try your app with it before you switch.
 

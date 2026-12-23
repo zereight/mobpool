@@ -37,6 +37,9 @@ class Ticket:
     # False when only this waiter's own limits or wishes hold it back; others
     # may then pass it.
     blocking: bool = True
+    # True for a request that takes only certain devices. Others may take a
+    # running device past it, because it had its chance and did not want it.
+    choosy: bool = False
 
     def rank(self, now: float) -> tuple[float, float, str]:
         """Sort key: the smallest is served first."""
@@ -44,9 +47,11 @@ class Ticket:
         return (-aged, self.since, self.ticket_id)
 
 
-def new_ticket(platform: str, owner: str, priority: int) -> Ticket:
+def new_ticket(
+    platform: str, owner: str, priority: int, choosy: bool = False
+) -> Ticket:
     now = time.time()
-    return Ticket(uuid.uuid4().hex, platform, owner, priority, now, os.getpid(), now)
+    return Ticket(uuid.uuid4().hex, platform, owner, priority, now, os.getpid(), now, choosy=choosy)
 
 
 def _folder(cfg: MobpoolConfig) -> Path:
@@ -78,14 +83,13 @@ def waiting(cfg: MobpoolConfig, platform: str | None = None) -> list[Ticket]:
     return sorted(found, key=lambda item: item.rank(now))
 
 
-def next_before(cfg: MobpoolConfig, mine: Ticket) -> Ticket | None:
-    """The waiter that has to be served before ``mine``, if any."""
+def waiting_before(cfg: MobpoolConfig, mine: Ticket) -> list[Ticket]:
+    """The waiters that have to be served before ``mine``, next one first."""
     now = time.time()
-    for ticket in waiting(cfg, mine.platform):
-        if (
-            ticket.blocking
-            and ticket.ticket_id != mine.ticket_id
-            and ticket.rank(now) < mine.rank(now)
-        ):
-            return ticket
-    return None
+    return [
+        ticket
+        for ticket in waiting(cfg, mine.platform)
+        if ticket.blocking
+        and ticket.ticket_id != mine.ticket_id
+        and ticket.rank(now) < mine.rank(now)
+    ]

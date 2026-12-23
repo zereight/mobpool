@@ -56,7 +56,14 @@ from mobpool.platforms.base import DeviceInfo, PlatformAdapter
 from mobpool.platforms.ios import IOSAdapter
 from mobpool.pool_store import load_pools, save_pools
 from mobpool.procs import AncestorProcess, capture_ancestors
-from mobpool.queue import Ticket, new_ticket, next_before, remove_ticket, waiting, write_ticket
+from mobpool.queue import (
+    Ticket,
+    new_ticket,
+    remove_ticket,
+    waiting,
+    waiting_before,
+    write_ticket,
+)
 from mobpool.selection import Wanted, change_tags, load_tags
 from mobpool.stale import VERDICT_CANDIDATE, StaleRow, reuse_refusal
 
@@ -656,7 +663,12 @@ def _acquire(
     failures: list[str] = []
     failed_ids: set[str] = set()
     said_waiting = ""
-    ticket = new_ticket(platform, (owner or "").strip() or cfg.owner_label, priority)
+    ticket = new_ticket(
+        platform,
+        (owner or "").strip() or cfg.owner_label,
+        priority,
+        choosy=bool(wanted or keep),
+    )
     try:
         while True:
             try:
@@ -714,7 +726,7 @@ def _acquire(
                 _emit(f"WAIT up to {int(remaining)}s: {outcome.message}")
             if wait_sec > 0:
                 # Waiting for one kind of device keeps nobody from another.
-                picky = outcome.code == "no_device" and bool(wanted or keep)
+                picky = outcome.code == "no_device" and ticket.choosy
                 write_ticket(
                     cfg, ticket, blocking=outcome.code in _SHARED_WAITS and not picky
                 )
@@ -799,11 +811,16 @@ def _reserve_device(
                 f"you already hold {len(held)}/{cfg.owner_cap} devices "
                 f"({', '.join(held)}). Release one first.",
             )
-    ahead = next_before(cfg, ticket)
-    if ahead is not None:
+    ahead = waiting_before(cfg, ticket)
+
+    def _queued(first: Ticket) -> ServiceResult:
         return _blocked(
-            "queued", f"{ahead.owner or 'another session'} is waiting for {platform} first."
+            "queued", f"{first.owner or 'another session'} is waiting for {platform} first."
         )
+
+    for other in ahead:
+        if not other.choosy:
+            return _queued(other)
 
     def _owner_of(candidate_id: str) -> OwnerInfo | None:
         return resolve_device_owner(
@@ -905,6 +922,8 @@ def _reserve_device(
         )
         return _acquired(record, dev.target_id, in_pool=True, reused=True)
 
+    if ahead:
+        return _queued(ahead[0])
     booting = booting_claims(cfg)
     for claim in booting:
         listed = next(

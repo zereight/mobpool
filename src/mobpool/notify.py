@@ -6,6 +6,7 @@ kind is sent at most once per ten minutes, whoever triggers it.
 
 from __future__ import annotations
 
+import http.client
 import json
 from pathlib import Path
 import subprocess
@@ -59,15 +60,15 @@ def notify(cfg: MobpoolConfig, kind: str, platform: str, text: str) -> None:
             print(f"mobpool: warning: notification failed: {exc}", file=sys.stderr)
     if cfg.notify_webhook:
         body = json.dumps({"event": kind, "platform": platform, "text": text})
-        request = urllib.request.Request(
-            cfg.notify_webhook,
-            data=body.encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": "mobpool"},
-        )
         try:
+            request = urllib.request.Request(
+                cfg.notify_webhook,
+                data=body.encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "mobpool"},
+            )
             with urllib.request.urlopen(request, timeout=_TIMEOUT_SEC):
                 pass
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             # The address may hold a secret; the error type is enough.
             print(
                 f"mobpool: warning: webhook failed: {type(exc).__name__}", file=sys.stderr

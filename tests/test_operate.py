@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
@@ -210,6 +211,23 @@ class TestNotices(AcquireCase):
         self.assertEqual(result.code, "no_capacity")
         self.assertEqual(err.getvalue().count("warning"), 2)
         self.assertNotIn("token", err.getvalue())
+
+    def test_broken_webhook_is_only_a_warning(self) -> None:
+        for number, error in enumerate(
+            (http.client.BadStatusLine("x"), http.client.InvalidURL("token"))
+        ):
+            cfg = replace(self.cfg, notify_webhook="https://example.com/token")
+            err = io.StringIO()
+            with self.subTest(error), mock.patch(
+                "mobpool.notify.urllib.request.urlopen", side_effect=error
+            ), redirect_stderr(err):
+                notify(cfg, f"kind-{number}", "ios", "text")
+            self.assertIn("webhook failed", err.getvalue())
+            self.assertNotIn("token", err.getvalue())
+        err = io.StringIO()
+        with redirect_stderr(err):
+            notify(replace(self.cfg, notify_webhook="https://[token/"), "kind", "ios", "text")
+        self.assertIn("webhook failed", err.getvalue())
 
     def test_long_wait(self) -> None:
         self.pool()
