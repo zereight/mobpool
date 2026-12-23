@@ -17,6 +17,7 @@ from mobpool.config import MobpoolConfig, load_config
 from mobpool.memory import mac_free_memory_pct
 from mobpool.platforms.base import PlatformAdapter
 from mobpool.service import (
+    ServiceResult,
     acquire_device,
     collect_audit,
     default_adapters,
@@ -31,19 +32,31 @@ from mobpool.service import (
 from mobpool.stale import collect_stale, format_stale_report, stale_summary
 
 
+def _finish(result: ServiceResult, as_json: bool) -> int:
+    """Print a command's outcome: one line for people, one object for programs."""
+    if as_json:
+        print(json.dumps(result.to_dict(), indent=2))
+    elif result.message:
+        print(result.message)
+    return result.exit_code
+
+
 def cmd_init(
     cfg: MobpoolConfig,
     adapters: dict[str, PlatformAdapter],
     platform_sel: str,
     count: int | None,
+    as_json: bool = False,
 ) -> int:
     printed: list[str] = []
 
     def _log(line: str) -> None:
         printed.append(line)
-        print(line)
+        print(line, file=sys.stderr if as_json else sys.stdout)
 
     result = init_pools(cfg, adapters, platform_sel, count, on_log=_log)
+    if as_json:
+        return _finish(result, True)
     if (
         not result.ok
         and result.message
@@ -121,6 +134,14 @@ def _print_audit_report(
         for item in orphans:
             print(f"  {item['shutdown_hint']}")
 
+    stopped = report["stopped_leases"]
+    assert isinstance(stopped, list)
+    for item in stopped:
+        print(
+            f"  [{item['platform']}] {item['device_id']} is leased by {item['owner']} "
+            f"but not running. Its owner can run: mobpool release {item['device_id']}"
+        )
+
     free_pct = report["free_memory_pct"]
     free_label = f"{free_pct}%" if free_pct is not None else "unknown"
     print(f"Mac memory free: {free_label} (floor {cfg.min_free_pct}%)")
@@ -131,10 +152,20 @@ def cmd_preflight(
     adapters: dict[str, PlatformAdapter],
     platform: str,
     free_pct_fn: Callable[[], int | None],
+    as_json: bool = False,
 ) -> int:
     report = collect_audit(cfg, adapters, "all", free_pct_fn)
-    _print_audit_report(cfg, "all", report)
     ok, reasons = evaluate_preflight_report(cfg, platform, report)
+    if as_json:
+        blocked = ServiceResult(
+            ok=ok,
+            exit_code=0 if ok else 1,
+            message="BLOCKED: " + "; ".join(reasons),
+            data={"code": "no_capacity", "retryable": True, "reasons": reasons},
+        )
+        free = ServiceResult(True, 0, f"OK to boot one more {platform} device.")
+        return _finish(free if ok else blocked, True)
+    _print_audit_report(cfg, "all", report)
     if ok:
         print(f"OK to boot one more {platform} device.")
     else:
@@ -178,9 +209,11 @@ def cmd_acquire(
     free_pct_fn: Callable[[], int | None],
     wait_sec: float = 0.0,
     reuse_booted: bool = False,
+    request_id: str = "",
+    as_json: bool = False,
 ) -> int:
     def _log(line: str) -> None:
-        if line.startswith(("SKIP ", "WAIT ")):
+        if as_json or line.startswith(("SKIP ", "WAIT ")):
             print(line, file=sys.stderr)
         else:
             print(line)
@@ -195,11 +228,10 @@ def cmd_acquire(
             free_pct_fn=free_pct_fn,
             wait_sec=wait_sec,
             reuse_booted=reuse_booted,
+            request_id=request_id,
             on_log=_log,
         )
-    if result.message:
-        print(result.message)
-    return result.exit_code
+    return _finish(result, as_json)
 
 
 def cmd_renew(
@@ -208,11 +240,10 @@ def cmd_renew(
     device_or_runtime_id: str,
     ttl_sec: int | None,
     force: bool = False,
+    as_json: bool = False,
 ) -> int:
     result = renew_device(cfg, adapters, device_or_runtime_id, ttl_sec, force)
-    if result.message:
-        print(result.message)
-    return result.exit_code
+    return _finish(result, as_json)
 
 
 def cmd_release(
@@ -221,20 +252,20 @@ def cmd_release(
     device_or_runtime_id: str,
     keep_apps: bool,
     force: bool,
+    as_json: bool = False,
 ) -> int:
     result = release_device(cfg, adapters, device_or_runtime_id, keep_apps, force)
-    if result.message:
-        print(result.message)
-    return result.exit_code
+    return _finish(result, as_json)
 
 
 def cmd_owners(
     cfg: MobpoolConfig,
     adapters: dict[str, PlatformAdapter],
     platform_sel: str,
+    as_json: bool = False,
 ) -> int:
     prune_expired_claims(cfg)
-    found_any = False
+    found: list[dict[str, object]] = []
     for plat in platforms_for(platform_sel):
         adapter = adapters[plat]
         ok, _ = adapter.is_available()
@@ -245,9 +276,22 @@ def cmd_owners(
                 cfg, adapter, dev.device_id, check_app=(dev.state == "Booted")
             )
             if owner is not None:
-                found_any = True
-                print(f"{plat}\t{dev.device_id}\t{owner.display()}")
-    if not found_any:
+                found.append(
+                    {
+                        "platform": plat,
+                        "device_id": dev.device_id,
+                        "source": owner.source,
+                        "owner": owner.label,
+                        "is_self": owner.is_self,
+                        "state": owner.state,
+                        "expires_in_sec": owner.expires_in_sec,
+                    }
+                )
+                if not as_json:
+                    print(f"{plat}\t{dev.device_id}\t{owner.display()}")
+    if as_json:
+        print(json.dumps({"ok": True, "code": "ok", "owners": found}, indent=2))
+    elif not found:
         print("No claimed devices.")
     return 0
 
@@ -288,13 +332,12 @@ def cmd_slim(
     device_or_runtime_id: str,
     platform: str | None,
     force: bool = False,
+    as_json: bool = False,
 ) -> int:
     result = slim_device(
         cfg, adapters, device_or_runtime_id, platform=platform, force=force
     )
-    if result.message:
-        print(result.message)
-    return result.exit_code
+    return _finish(result, as_json)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -336,6 +379,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also lease a running pool device mobpool has no record of, if it shows no sign of use.",
     )
 
+    p_acq.add_argument(
+        "--request-id",
+        default="",
+        metavar="ID",
+        help="Repeating an acquire with the same ID returns the same device while its lease lasts.",
+    )
+
     p_ren = sub.add_parser("renew", help="Extend an active TTL lease (heartbeat).")
     p_ren.add_argument("device_id")
     p_ren.add_argument("--ttl", type=int, default=None)
@@ -373,6 +423,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bypass ownership protection when slimming a booted device.",
     )
 
+    for command in (p_init, p_pre, p_acq, p_ren, p_rel, p_own, p_slim):
+        command.add_argument(
+            "--json",
+            action="store_true",
+            dest="as_json",
+            help="Print one JSON object; progress goes to stderr.",
+        )
+
     return parser
 
 
@@ -389,13 +447,15 @@ def run_cli(
 
     command = args.command or "audit"
     if command == "init":
-        return cmd_init(config, resolved_adapters, args.platform, args.count)
+        return cmd_init(config, resolved_adapters, args.platform, args.count, args.as_json)
     if command == "audit":
         as_json = getattr(args, "as_json", False)
         platform = getattr(args, "platform", "all")
         return cmd_audit(config, resolved_adapters, platform, as_json, free_pct_fn)
     if command == "preflight":
-        return cmd_preflight(config, resolved_adapters, args.platform, free_pct_fn)
+        return cmd_preflight(
+            config, resolved_adapters, args.platform, free_pct_fn, args.as_json
+        )
     if command == "acquire":
         return cmd_acquire(
             config,
@@ -406,22 +466,36 @@ def run_cli(
             free_pct_fn,
             wait_sec=args.wait,
             reuse_booted=args.reuse_booted,
+            request_id=args.request_id,
+            as_json=args.as_json,
         )
     if command == "renew":
-        return cmd_renew(config, resolved_adapters, args.device_id, args.ttl, args.force)
+        return cmd_renew(
+            config, resolved_adapters, args.device_id, args.ttl, args.force, args.as_json
+        )
     if command == "release":
         return cmd_release(
-            config, resolved_adapters, args.device_id, args.keep_apps, args.force
+            config,
+            resolved_adapters,
+            args.device_id,
+            args.keep_apps,
+            args.force,
+            args.as_json,
         )
     if command == "owners":
-        return cmd_owners(config, resolved_adapters, args.platform)
+        return cmd_owners(config, resolved_adapters, args.platform, args.as_json)
     if command == "stale":
         as_json = getattr(args, "as_json", False)
         platform = getattr(args, "platform", "all")
         return cmd_stale(config, resolved_adapters, platform, as_json)
     if command == "slim":
         return cmd_slim(
-            config, resolved_adapters, args.device_id, args.platform, args.force
+            config,
+            resolved_adapters,
+            args.device_id,
+            args.platform,
+            args.force,
+            args.as_json,
         )
     parser.print_help()
     return 2

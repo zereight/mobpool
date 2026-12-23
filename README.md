@@ -214,17 +214,29 @@ sequenceDiagram
 
 | Command | Flags | Description |
 |---|---|---|
-| `mobpool init` | `--platform ios\|android\|all`, `--count N` | Picks unowned devices (preferring plain `iOS-X-Y` runtimes), applies slimming, and saves pool to `~/.config/mobpool/pools.json` |
+| `mobpool init` | `--platform ios\|android\|all`, `--count N`, `--json` | Picks unowned devices (preferring plain `iOS-X-Y` runtimes), applies slimming, and saves pool to `~/.config/mobpool/pools.json` |
 | `mobpool audit` | `--platform ios\|android\|all`, `--json` | Lists booted devices, RAM/CPU usage, slim status, active owners, and Mac free memory % |
-| `mobpool preflight` | `--platform ios\|android` | Runs audit and exits non-zero if platform cap, total cap, or Mac memory floor would be exceeded |
-| `mobpool acquire` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL`, `--wait TIME`, `--reuse-booted` | Takes back a running pool device whose session died, or reserves a free one under the lock, checks caps/memory, boots it slim, and writes a TTL lease ([details](#how-acquire-picks-a-device)) |
-| `mobpool renew <id>` | `--ttl SEC`, `--force` | Extends an active TTL lease (heartbeat) by UDID, AVD name, or `emulator-XXXX` serial; refuses leases owned by another session unless `--force` |
-| `mobpool release <id>` | `--keep-apps`, `--force` | Refuses to kill non-self owned devices unless `--force`; cleans user apps, shuts down, and removes lease |
-| `mobpool owners` | `--platform ios\|android\|all` | Lists all currently claimed devices and their resolved owner source |
+| `mobpool preflight` | `--platform ios\|android`, `--json` | Runs audit and exits non-zero if platform cap, total cap, or Mac memory floor would be exceeded |
+| `mobpool acquire` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL`, `--wait TIME`, `--reuse-booted`, `--request-id ID`, `--json` | Takes back a running pool device whose session died, or reserves a free one under the lock, checks caps/memory, boots it slim, and writes a TTL lease ([details](#how-acquire-picks-a-device)) |
+| `mobpool renew <id>` | `--ttl SEC`, `--force`, `--json` | Extends an active TTL lease (heartbeat) by UDID, AVD name, or `emulator-XXXX` serial; refuses leases owned by another session unless `--force` |
+| `mobpool release <id>` | `--keep-apps`, `--force`, `--json` | Refuses to kill non-self owned devices unless `--force`; cleans user apps, shuts down, and removes lease |
+| `mobpool owners` | `--platform ios\|android\|all`, `--json` | Lists all currently claimed devices and their resolved owner source |
 | `mobpool stale` | `--platform ios\|android\|all`, `--json` | Read-only report of booted pool devices whose lease expired and whose recorded session processes are gone; never boots, shuts down or releases anything |
-| `mobpool slim <id>` | `--platform ios\|android`, `--force` | Applies the slimming profile (`simslim on` / `avdslim on`); blocks non-self owned devices unless `--force` |
+| `mobpool slim <id>` | `--platform ios\|android`, `--force`, `--json` | Applies the slimming profile (`simslim on` / `avdslim on`); blocks non-self owned devices unless `--force` |
 
 ---
+
+### Output for Programs (`--json`)
+
+Every command takes `--json` and prints one object to stdout; progress goes to stderr. Exit codes are the same with and without it: `0` done, `1` refused or failed, `2` wrong usage, unknown device or missing tools.
+
+```json
+{"ok": false, "code": "no_capacity", "retryable": true, "exit_code": 1, "message": "BLOCKED: ios cap reached (2/2 booted)", "reasons": ["ios cap reached (2/2 booted)"]}
+```
+
+`retryable` is true when the same command can work later without anyone changing anything. `audit`, `stale` and `owners` print their report instead. Codes: `ok`, `no_capacity`, `starting`, `no_device`, `lock_timeout`, `booting` (these are retryable), `no_pool`, `not_owner`, `no_lease`, `device_stopped`, `boot_failed`, `tool_failed`, `request_id_conflict`, `unknown_device`, `unavailable`, `invalid_request`, `failed`.
+
+`acquire --request-id ID` makes a repeat safe: while the lease of the first call lasts, the same ID returns the same device instead of a second one.
 
 ### How `acquire` Picks a Device
 
@@ -324,7 +336,8 @@ The web dashboard (`mobpool gui`) and the macOS app were removed after `v0.1.0`;
 | `MOBPOOL_APP_ID` | `app_id` | unset | Bundle/package ID treated as an active owner while running |
 | `MOBPOOL_WORKTREE_CLAIMS_DIR` | `worktree_claims_dir` | unset | Directory of `<device_id>/owner` external worktree claim files (also checks `RB_CLAIMS`) |
 | `MOBPOOL_FORCE_RELEASE` | — | `0` | Set `1` to bypass non-self owner protection on `release` |
-| `MOBPOOL_SESSION` | — | unset | Optional session label written into new leases and the event log |
+| `MOBPOOL_MAX_TTL` | `max_ttl_sec` | `43200` | Longest TTL a lease or renewal may get; more is cut to this |
+| `MOBPOOL_SESSION` | — | detected | Session id written into new leases and the event log; [decides who holds a lease](#ownership--safety-model) |
 | `MOBPOOL_EVENTS_FILE` | — | `<config_dir>/events.jsonl` | Append-only JSONL log of lease events (`boot_start`, `boot_fail`, `acquire`, `renew`, `renew_miss`, `release`, `expire`, `stale_seen`) |
 | `MOBPOOL_STALE_AFTER_MIN` | `stale_after_min` | `60` | Minutes a lease must have been expired before `mobpool stale` may call a device a candidate (and `acquire` may take it back) |
 | `MOBPOOL_STARTS_AT_ONCE` | `starts_at_once` | `1` | Devices that may boot at the same time (1-4) |
@@ -344,7 +357,15 @@ Before booting, selecting pool devices, or shutting anything down, `mobpool` res
 
 Any device owned by another session is marked `[claimed:...]` in `audit`, skipped by `init` and `acquire`, and protected from `release` unless explicitly overridden with `--force` or `MOBPOOL_FORCE_RELEASE=1`.
 
-A lease can only be renewed by the session that holds it: the same `MOBPOOL_OWNER`, or the workspace that acquired it (or a folder inside it). Renewing someone else's lease prints `BLOCKED` and leaves it untouched, so a dead session's lease still expires on time. `renew --force` overrides this; `MOBPOOL_FORCE_RELEASE` does not.
+A lease belongs to the session that took it. `mobpool` decides in this order:
+
+1. **Session id.** `MOBPOOL_SESSION`, or else the id Claude Code, Codex or Pi gives its shell commands. The same id is always the same session, in any folder. Two different `MOBPOOL_SESSION` values are always different sessions. A detected id can change when a conversation is resumed, so it only blocks while the other session's own process is still running.
+2. **`MOBPOOL_OWNER`.** The label of the lease, or of the session that took it.
+3. **Workspace.** The folder that acquired the lease, or one inside it.
+
+`renew`, `release` and `slim` from another session print `BLOCKED` and leave the lease untouched, so a dead session's lease still expires on time. `--force` overrides this; `MOBPOOL_FORCE_RELEASE` does so for `release` and `slim` only.
+
+`renew` also refuses when the device is no longer running, and `audit` lists such leases; `release` it and acquire again.
 
 ---
 

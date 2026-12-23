@@ -102,6 +102,7 @@ class TestEventLog(unittest.TestCase):
             root = Path(tmp)
             cfg = make_cfg(root, owner_label="agent-a", workspace=root / "ws-a")
             adapters = make_adapters()
+            adapters["ios"].boot_and_slim("SIM-1")
             write_claim(cfg, "SIM-1", "ios", owner="agent-a", ttl_sec=600)
 
             with redirect_stdout(io.StringIO()):

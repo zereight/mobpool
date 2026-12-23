@@ -59,6 +59,27 @@ def _resolve_int(name: str, file_cfg: dict[str, Any], key: str, default: int) ->
     return default
 
 
+# Agent runtimes that tell their shell commands which session they are in.
+_SESSION_VARS: tuple[tuple[str, str], ...] = (
+    ("CLAUDE_CODE_SESSION_ID", "claude"),
+    ("CODEX_THREAD_ID", "codex"),
+    ("PI_SESSION_ID", "pi"),
+)
+AUTO_SESSION_PREFIX = "auto:"
+
+
+def detect_session() -> str:
+    """The caller's session: MOBPOOL_SESSION, else its agent runtime's id."""
+    explicit = os.environ.get("MOBPOOL_SESSION", "").strip()
+    if explicit:
+        return explicit
+    for name, runtime in _SESSION_VARS:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return f"{AUTO_SESSION_PREFIX}{runtime}:{value}"
+    return ""
+
+
 def _clamp(key: str, value: int, low: int, high: int) -> int:
     bounded = max(low, min(high, value))
     if bounded != value:
@@ -101,6 +122,9 @@ class MobpoolConfig:
     starts_at_once: int = 1
     ios_boot_timeout_sec: int = 120
     android_boot_timeout_sec: int = 120
+    max_ttl_sec: int = 43200
+    # Which agent session is calling; see current_session().
+    session: str = ""
 
 
 def load_config() -> MobpoolConfig:
@@ -174,6 +198,13 @@ def load_config() -> MobpoolConfig:
         stale_after_min=_resolve_int(
             "MOBPOOL_STALE_AFTER_MIN", file_cfg, "stale_after_min", 60
         ),
+        max_ttl_sec=_clamp(
+            "max_ttl_sec",
+            _resolve_int("MOBPOOL_MAX_TTL", file_cfg, "max_ttl_sec", 43200),
+            60,
+            7 * 86400,
+        ),
+        session=detect_session(),
         starts_at_once=_clamp(
             "starts_at_once",
             _resolve_int("MOBPOOL_STARTS_AT_ONCE", file_cfg, "starts_at_once", 1),
