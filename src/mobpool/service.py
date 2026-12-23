@@ -24,6 +24,17 @@ from mobpool.claims import (
     resolve_owner,
     write_claim,
 )
+from mobpool.clones import (
+    CLONE_PREFIX,
+    CloneRecord,
+    deletion_refusal,
+    find_clone,
+    forget_clone,
+    load_clones,
+    new_clone_name,
+    register_clone,
+    update_clone,
+)
 from mobpool.config import MobpoolConfig
 from mobpool.events import (
     EVENT_ACQUIRE,
@@ -194,6 +205,9 @@ def collect_audit(
             elif dev.device_id in pool_set:
                 tag = "pool"
                 is_orphan = False
+            elif find_clone(cfg, dev.device_id) is not None:
+                tag = "clone, see: mobpool clones"
+                is_orphan = False
             else:
                 tag = "orphan"
                 is_orphan = True
@@ -301,6 +315,10 @@ MAX_BOOT_ATTEMPTS = 3
 # How long an acquire without --wait still queues behind another boot.
 _START_GRACE_SEC = 10.0
 _WAIT_POLL_SEC = 2.0
+# Longest time copying a device may take, as the adapters bound it.
+_COPY_LIMIT_SEC = 600
+# How long a stopped device may take to be really gone.
+_OFF_LIMIT_SEC = 60.0
 # Refusals that pass quickly, so even an acquire without --wait sits them out.
 _SHORT_WAITS = frozenset({"starting", "queued"})
 # Refusals that would hit any other waiter too. A waiter held back by
@@ -309,6 +327,11 @@ _SHARED_WAITS = frozenset(
     {"no_capacity", "starting", "queued", "no_device", "draining", "lock_timeout"}
 )
 _TOOL_ERRORS = (RuntimeError, OSError, subprocess.SubprocessError)
+
+
+def _list_strict(adapter: PlatformAdapter) -> list[DeviceInfo]:
+    """The installed devices, or an error when the tools do not answer."""
+    return list(getattr(adapter, "list_available_strict", adapter.list_available)())
 
 
 def _collect_boot_snapshot(
@@ -332,8 +355,7 @@ def _collect_boot_snapshot(
             continue
         # A failed query must not read as "nothing is running": that would
         # let every cap through.
-        lister = getattr(adapter, "list_available_strict", adapter.list_available)
-        devices = list(lister())
+        devices = _list_strict(adapter)
         available_by_platform[plat] = devices
         counts[plat] = sum(1 for dev in devices if dev.state in _RUNNING_STATES)
     return counts, unavailable, available_by_platform
@@ -388,7 +410,7 @@ def init_pools(
         target_n = count if count is not None else cap_for(cfg, plat)
         excluded: set[str] = set()
         for dev in adapter.list_available():
-            if dev.state == "Booted":
+            if dev.state == "Booted" or dev.name.startswith(CLONE_PREFIX):
                 excluded.add(dev.device_id)
                 continue
             owner = resolve_device_owner(
@@ -468,6 +490,8 @@ class _Reservation:
     record: ClaimRecord
     ancestors: tuple[AncestorProcess, ...]
     in_pool: bool
+    # Set when `record` holds a source device that is still to be copied.
+    clone: bool = False
 
 
 def _lock_timeout(exc: LockTimeoutError) -> ServiceResult:
@@ -543,6 +567,7 @@ def acquire_device(
     reuse_booted: bool = False,
     request_id: str = "",
     priority: int = 0,
+    clone_of: str | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> ServiceResult:
     """Lease one device: reserve it under the lock, then boot it outside.
@@ -569,6 +594,10 @@ def acquire_device(
         if on_log is not None:
             on_log(line)
 
+    if clone_of is not None:
+        # The source is reserved like a device to boot, then copied.
+        device_id, allow_non_pool = clone_of, True
+
     started = time.monotonic()
     failures: list[str] = []
     failed_ids: set[str] = set()
@@ -586,6 +615,7 @@ def acquire_device(
                         owner,
                         free_pct_fn,
                         device_id=device_id,
+                        clone=clone_of is not None,
                         allow_non_pool=allow_non_pool,
                         match_workspace=match_workspace,
                         self_owners=self_owners,
@@ -649,6 +679,7 @@ def _reserve_device(
     free_pct_fn: Callable[[], int | None],
     *,
     device_id: str | None,
+    clone: bool,
     allow_non_pool: bool,
     match_workspace: bool,
     self_owners: set[str] | None,
@@ -710,7 +741,8 @@ def _reserve_device(
                 data={"code": "unknown_device"},
             )
         if target.state != "Shutdown":
-            return _blocked("device_busy", f"{device_id} is already booted.")
+            detail = "; only a device that is shut down can be copied" if clone else ""
+            return _blocked("device_busy", f"{device_id} is already booted{detail}.")
         if device_id not in pool_ids and not allow_non_pool:
             return _blocked(
                 "not_in_pool",
@@ -720,7 +752,7 @@ def _reserve_device(
                 requires_non_pool_confirm=True,
             )
         holder = _owner_of(device_id)
-        if holder is not None and not holder.is_self:
+        if holder is not None and (clone or not holder.is_self):
             return _blocked(
                 "device_busy",
                 f"{device_id} is owned by {holder.display()}.",
@@ -808,14 +840,18 @@ def _reserve_device(
                 device_id=candidate_id,
                 platform=platform,
                 owner=owner,
-                ttl_sec=_booting_ttl(cfg, platform),
+                ttl_sec=_booting_ttl(cfg, platform) + (_COPY_LIMIT_SEC if clone else 0),
                 workspace=claim_workspace,
                 ancestors=ancestors,
                 state=STATE_BOOTING,
                 request_id=request_id,
             )
-        _record_lease_event(cfg, EVENT_BOOT_START, record, ancestors)
-        return _Reservation(record, ancestors, in_pool=candidate_id in pool_ids)
+        if not clone:
+            # A source is never started, so its history must not say so.
+            _record_lease_event(cfg, EVENT_BOOT_START, record, ancestors)
+        return _Reservation(
+            record, ancestors, in_pool=candidate_id in pool_ids, clone=clone
+        )
 
     if skipped:
         return _blocked(
@@ -900,10 +936,17 @@ def _boot_reserved(
     ttl_sec: int | None,
     emit: Callable[[str], None],
 ) -> ServiceResult:
+    if reservation.clone:
+        try:
+            emit(f"Copying {reservation.record.device_id}...")
+            reservation = _clone_reserved(cfg, adapter, reservation)
+        except _TOOL_ERRORS as exc:
+            return ServiceResult(ok=False, exit_code=1, message=str(exc))
     record = reservation.record
     device_id = record.device_id
+    is_clone = find_clone(cfg, device_id) is not None
     try:
-        if not reservation.in_pool:
+        if not reservation.in_pool and not is_clone:
             emit(f"Preparing non-pool {record.platform} device {device_id}...")
             adapter.prepare_pool_device(device_id)
         kind = "pool device" if reservation.in_pool else "device"
@@ -931,6 +974,107 @@ def _boot_reserved(
     return _acquired(lease, target_id, in_pool=reservation.in_pool, reused=False)
 
 
+def _stop_source(
+    cfg: MobpoolConfig, adapter: PlatformAdapter, source: ClaimRecord
+) -> None:
+    """Switch the source off again if copying it was cut short.
+
+    `simslim clone` starts an iOS source for a moment. It was off when we
+    reserved it, and our reservation has kept everyone else away since.
+    """
+    held = read_active_claim(cfg, source.device_id)
+    if held is None or held.lease_id != source.lease_id:
+        return
+    try:
+        if any(
+            dev.device_id == source.device_id and dev.state != "Shutdown"
+            for dev in _list_strict(adapter)
+        ):
+            adapter.release_device(source.device_id, keep_apps=True)
+    except _TOOL_ERRORS:
+        pass
+
+
+def _clone_reserved(
+    cfg: MobpoolConfig, adapter: PlatformAdapter, reservation: _Reservation
+) -> _Reservation:
+    """Copy the reserved source and move the reservation over to the copy.
+
+    The name is registered before the copy exists, so whatever a killed
+    process leaves behind can still be found by `mobpool clones`.
+    """
+    source = reservation.record
+    make = getattr(adapter, "clone_device", None)
+    name = new_clone_name()
+    try:
+        if make is None:
+            raise RuntimeError(f"{source.platform} devices cannot be copied")
+        with state_lock(cfg.config_dir):
+            register_clone(cfg, name, source.platform, source.device_id)
+        try:
+            clone_id = make(source.device_id, name)
+        except _TOOL_ERRORS:
+            if not any(dev.name == name for dev in _list_strict(adapter)):
+                with state_lock(cfg.config_dir):
+                    forget_clone(cfg, name)
+            raise
+        with state_lock(cfg.config_dir):
+            update_clone(cfg, name, device_id=clone_id)
+            record = write_claim(
+                cfg,
+                device_id=clone_id,
+                platform=source.platform,
+                owner=source.owner,
+                ttl_sec=source.ttl_sec,
+                workspace=source.workspace,
+                session=source.session,
+                ancestors=source.ancestors,
+                state=STATE_BOOTING,
+                request_id=source.request_id,
+            )
+    except BaseException:
+        _stop_source(cfg, adapter, source)
+        raise
+    finally:
+        with state_lock(cfg.config_dir):
+            held = read_active_claim(cfg, source.device_id)
+            if held is not None and held.lease_id == source.lease_id:
+                remove_claim(cfg, source.device_id)
+    _record_lease_event(
+        cfg, EVENT_BOOT_START, record, source.ancestors, clone_of=source.device_id
+    )
+    return _Reservation(record, source.ancestors, in_pool=False)
+
+
+def _wait_until_off(adapter: PlatformAdapter, device_id: str) -> None:
+    """Wait for a stopped device's own process, which still writes its files."""
+    started_at = getattr(adapter, "started_at", lambda _device_id: None)
+    deadline = time.monotonic() + _OFF_LIMIT_SEC
+    while time.monotonic() < deadline:
+        running = any(
+            dev.device_id == device_id and dev.state != "Shutdown"
+            for dev in _list_strict(adapter)
+        )
+        if not running and started_at(device_id) is None:
+            return
+        time.sleep(0.5)
+    raise RuntimeError(f"{device_id} did not stop within {_OFF_LIMIT_SEC:.0f}s")
+
+
+def _delete_clone(
+    cfg: MobpoolConfig, adapter: PlatformAdapter, clone: CloneRecord
+) -> str | None:
+    """Delete a copy we hold the lease of. Returns why it was left, or None."""
+    _wait_until_off(adapter, clone.device_id)
+    refusal = deletion_refusal(cfg, clone, _list_strict(adapter))
+    if refusal is not None:
+        return refusal
+    adapter.delete_clone(clone.device_id)  # type: ignore[attr-defined]
+    with state_lock(cfg.config_dir):
+        forget_clone(cfg, clone.name)
+    return None
+
+
 def _abort_boot(
     cfg: MobpoolConfig,
     adapter: PlatformAdapter,
@@ -951,8 +1095,11 @@ def _abort_boot(
     if _is_ours():
         try:
             stopped = bool(adapter.release_device(record.device_id, keep_apps=True))
+            clone = find_clone(cfg, record.device_id)
+            if clone is not None:
+                _delete_clone(cfg, adapter, clone)
         except _TOOL_ERRORS:
-            stopped = False
+            pass  # A copy that is left over shows up in `mobpool clones`.
         try:
             with state_lock(cfg.config_dir):
                 if _is_ours():
@@ -1115,8 +1262,9 @@ def release_device(
         return _booting_result(canonical_id)
 
     # A device that is already off has nothing to clean or shut down.
+    clone = find_clone(cfg, canonical_id)
     ok = (dev is not None and dev.state == "Shutdown") or adapter.release_device(
-        canonical_id, keep_apps=keep_apps
+        canonical_id, keep_apps=keep_apps or clone is not None
     )
     if not ok:
         return ServiceResult(
@@ -1125,6 +1273,17 @@ def release_device(
             message=f"ERROR: failed to shut down {canonical_id}.",
             data={"code": "tool_failed"},
         )
+    note = ""
+    if clone is not None and keep_apps:
+        with state_lock(cfg.config_dir):
+            update_clone(cfg, clone.name, kept=True)
+        note = " (clone kept with its apps and data)"
+    elif clone is not None:
+        try:
+            left = _delete_clone(cfg, adapter, clone)
+        except _TOOL_ERRORS as exc:
+            left = str(exc)
+        note = " (clone deleted)" if left is None else f" (clone not deleted: {left})"
     try:
         with state_lock(cfg.config_dir):
             claim = read_active_claim(cfg, canonical_id)
@@ -1151,7 +1310,7 @@ def release_device(
     return ServiceResult(
         ok=True,
         exit_code=0,
-        message=f"RELEASED {canonical_id}",
+        message=f"RELEASED {canonical_id}{note}",
         data={"device_id": canonical_id, "keep_apps": keep_apps},
     )
 
@@ -1277,3 +1436,110 @@ def reclaim_stale(
             reclaimed=True,
         )
     return outcomes
+
+
+def list_clones(
+    cfg: MobpoolConfig, adapters: dict[str, PlatformAdapter]
+) -> list[dict[str, Any]]:
+    """Every registered copy with its state and lease."""
+    listings: dict[str, list[DeviceInfo]] = {}
+    rows: list[dict[str, Any]] = []
+    for clone in load_clones(cfg).values():
+        adapter = adapters[clone.platform]
+        if clone.platform not in listings:
+            listings[clone.platform] = _list_strict(adapter)
+        found = next(
+            (
+                dev
+                for dev in listings[clone.platform]
+                if dev.device_id == clone.device_id or dev.name == clone.name
+            ),
+            None,
+        )
+        owner = resolve_device_owner(
+            cfg, adapter, clone.device_id, check_app=False
+        ) if clone.device_id else None
+        rows.append(
+            {
+                "name": clone.name,
+                "platform": clone.platform,
+                "device_id": found.device_id if found else clone.device_id,
+                "source_id": clone.source_id,
+                "state": found.state if found else "missing",
+                "kept": clone.kept,
+                "created_at": clone.created_at,
+                "owner": _owner_to_dict(owner),
+            }
+        )
+    return rows
+
+
+def prune_clones(
+    cfg: MobpoolConfig,
+    adapters: dict[str, PlatformAdapter],
+    *,
+    include_kept: bool = False,
+) -> list[dict[str, Any]]:
+    """Delete copies that no lease uses any more (`mobpool clones --prune`)."""
+    outcomes: list[dict[str, Any]] = []
+    for row in list_clones(cfg, adapters):
+        outcome = {"name": row["name"], "device_id": row["device_id"], "deleted": False}
+        outcomes.append(outcome)
+        if row["owner"] is not None:
+            outcome["reason"] = f"in use by {row['owner']['display']}"
+            continue
+        if row["kept"] and not include_kept:
+            outcome["reason"] = "kept on purpose; add --include-kept to delete it"
+            continue
+        try:
+            outcome["reason"] = _prune_one(cfg, adapters[row["platform"]], row)
+        except _TOOL_ERRORS as exc:
+            outcome["reason"] = str(exc)
+        outcome["deleted"] = outcome["reason"] is None
+    return outcomes
+
+
+def _prune_one(
+    cfg: MobpoolConfig, adapter: PlatformAdapter, row: dict[str, Any]
+) -> str | None:
+    """Judge again under the lock, hold the copy, then delete it."""
+    name, device_id = row["name"], row["device_id"]
+    with acquire_lock(cfg.lock_dir):
+        clone = load_clones(cfg).get(name)
+        if clone is None:
+            return "already gone"
+        if any(
+            held.device_id in (clone.source_id, device_id) for held in booting_claims(cfg)
+        ):
+            return "being created right now"
+        if row["state"] == "missing":
+            if time.time() - clone.created_at < _COPY_LIMIT_SEC:
+                # The system may still finish a copy whose creator was killed.
+                return "not there yet; try again in ten minutes"
+            if clone.platform == "android":
+                # A copy that was cut short has files but is no device yet.
+                adapter.delete_clone(clone.name)  # type: ignore[attr-defined]
+            with state_lock(cfg.config_dir):
+                forget_clone(cfg, name)
+            return None
+        if row["state"] != "Shutdown":
+            refusal = reuse_refusal(cfg, adapter, device_id)
+            if refusal is not None:
+                return f"still running: {refusal}"
+        with state_lock(cfg.config_dir):
+            if read_active_claim(cfg, device_id) is not None:
+                return "in use"
+            if not clone.device_id:
+                # Its creator died before noting the id; the name is ours.
+                update_clone(cfg, name, device_id=device_id)
+                clone = load_clones(cfg)[name]
+            write_claim(cfg, device_id, clone.platform, owner="clone-cleanup", ttl_sec=600)
+    try:
+        if row["state"] != "Shutdown" and not adapter.release_device(
+            device_id, keep_apps=True
+        ):
+            return "shutdown failed"
+        return _delete_clone(cfg, adapter, clone)
+    finally:
+        with state_lock(cfg.config_dir):
+            remove_claim(cfg, device_id)

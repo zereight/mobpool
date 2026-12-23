@@ -217,12 +217,13 @@ sequenceDiagram
 | `mobpool init` | `--platform ios\|android\|all`, `--count N`, `--json` | Picks unowned devices (preferring plain `iOS-X-Y` runtimes), applies slimming, and saves pool to `~/.config/mobpool/pools.json` |
 | `mobpool audit` | `--platform ios\|android\|all`, `--json` | Lists booted devices, RAM/CPU usage, slim status, active owners, and Mac free memory % |
 | `mobpool preflight` | `--platform ios\|android`, `--json` | Runs audit and exits non-zero if platform cap, total cap, or Mac memory floor would be exceeded |
-| `mobpool acquire` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL`, `--wait TIME`, `--reuse-booted`, `--priority N`, `--request-id ID`, `--json` | Takes back a running pool device whose session died, or reserves a free one under the lock, checks caps/memory, boots it slim, and writes a TTL lease ([details](#how-acquire-picks-a-device)) |
-| `mobpool run -- <command>` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL`, `--wait TIME`, `--reuse-booted`, `--priority N`, `--keep-apps`, `--allow-sleep` | Leases a device, runs the command on it, renews the lease meanwhile and releases the device at the end ([details](#a-device-for-one-command-mobpool-run)) |
+| `mobpool acquire` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL`, `--wait TIME`, `--reuse-booted`, `--priority N`, `--clone-of DEVICE`, `--request-id ID`, `--json` | Takes back a running pool device whose session died, or reserves a free one under the lock, checks caps/memory, boots it slim, and writes a TTL lease ([details](#how-acquire-picks-a-device)) |
+| `mobpool run -- <command>` | `--platform ios\|android`, `--ttl SEC`, `--owner LABEL`, `--wait TIME`, `--reuse-booted`, `--priority N`, `--clone-of DEVICE`, `--keep-apps`, `--allow-sleep` | Leases a device, runs the command on it, renews the lease meanwhile and releases the device at the end ([details](#a-device-for-one-command-mobpool-run)) |
 | `mobpool renew <id>` | `--ttl SEC`, `--force`, `--json` | Extends an active TTL lease (heartbeat) by UDID, AVD name, or `emulator-XXXX` serial; refuses leases owned by another session unless `--force` |
 | `mobpool release <id>` | `--keep-apps`, `--force`, `--json` | Refuses to kill non-self owned devices unless `--force`; cleans user apps, shuts down, and removes lease |
 | `mobpool owners` | `--platform ios\|android\|all`, `--json` | Lists all currently claimed devices and their resolved owner source |
 | `mobpool stale` | `--platform ios\|android\|all`, `--json`, `--apply`, `--clean` | Reports booted pool devices whose lease expired and whose recorded session processes are gone. Read-only unless `--apply` is given, which shuts those candidates down |
+| `mobpool clones` | `--prune`, `--include-kept`, `--json` | Lists the copies made by `--clone-of`; `--prune` deletes those no lease uses |
 | `mobpool drain` | `--reason TEXT`, `--json` | Stops handing out devices, for example before maintenance; running leases, `renew` and `release` go on |
 | `mobpool resume` | `--json` | Hands out devices again |
 | `mobpool slim <id>` | `--platform ios\|android`, `--force`, `--json` | Applies the slimming profile (`simslim on` / `avdslim on`); blocks non-self owned devices unless `--force` |
@@ -249,6 +250,23 @@ mobpool run --platform android -- sh -c 'maestro --device "$MOBPOOL_TARGET_ID" t
 ```
 
 The command gets `MOBPOOL_DEVICE_ID`, `MOBPOOL_TARGET_ID` (the UDID or `emulator-XXXX`), `MOBPOOL_PLATFORM` and, on Android, `ANDROID_SERIAL`. `mobpool` renews the lease while it runs, keeps the Mac awake (`caffeinate`, unless `--allow-sleep`), and releases the device when the command ends, fails or is interrupted. The exit status is the command's own, `128 + n` if signal `n` ended it, or `125` if `mobpool` itself failed, such as when no device was free. If the lease is lost, for example through `release --force`, the command is stopped and the device is left alone.
+
+### A Fresh Copy per Lease (`--clone-of`)
+
+When every run needs the same app, test account or settings, set a device up once, shut it down, and lease copies of it:
+
+```bash
+mobpool run --platform ios --clone-of <UDID> --wait 5m -- ./ui-tests.sh
+mobpool acquire --platform android --clone-of Test_AVD
+mobpool clones            # copies, their source, state and lease
+mobpool clones --prune    # delete what a killed session left behind
+```
+
+- The source must be shut down, and its apps and data are not changed. On iOS `simslim` starts it for a moment while copying, to read which services it runs, and shuts it down again. It does not have to be in the pool; keep it out, so nobody changes it.
+- `release` (and the end of `mobpool run`) deletes the copy. `--keep-apps` keeps it, and `clones --prune` then skips it unless you add `--include-kept`.
+- `mobpool` deletes only copies it registered itself in `clones.json`, and only while the name still matches and the device is shut down, not in the pool and not a source.
+- All copies share the accounts, keychain and identifiers of the source, so a server sees them as one device. Use test accounts.
+- iOS copies are made by `simslim clone`. Android copies are file copies of the AVD, sharing disk blocks on APFS until something changes.
 
 ### How `acquire` Picks a Device
 
@@ -415,13 +433,15 @@ mobpool/
 │   ├── runner.py                # `mobpool run`
 │   ├── jsonfile.py              # Atomic JSON writes & pid check
 │   ├── pool_store.py            # Pool persistence (~/.config/mobpool/pools.json)
+│   ├── clones.py                # Registry and deletion rules for --clone-of copies
 │   ├── events.py                # Append-only lease event log (events.jsonl)
 │   ├── procs.py                 # Process table & recorded session ancestors
 │   ├── stale.py                 # Stale device report
 │   └── platforms/
 │       ├── base.py              # PlatformAdapter interface
 │       ├── ios.py               # xcrun simctl + simslim adapter
-│       └── android.py           # adb + emulator + optional avdslim adapter
+│       ├── android.py           # adb + emulator + optional avdslim adapter
+│       └── avd_files.py         # Copying and deleting AVD files
 └── tests/                       # Unit & CLI integration tests
 ```
 
